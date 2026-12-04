@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+mkdir -p "$HOME/.config/nim-swarm" "$HOME/.local/share/nim-swarm" "$HOME/.local/bin" \
+         "$HOME/.config/opencode/agents" "$HOME/.config/opencode/commands"
+
+[[ -f "$ROOT/bin/swarm" ]] && cp "$ROOT/bin/swarm" "$HOME/.local/bin/swarm" && chmod +x "$HOME/.local/bin/swarm" && ln -sf "$HOME/.local/bin/swarm" "$HOME/.local/bin/sw"
+[[ -f "$ROOT/src/swarm.py" ]] && cp "$ROOT/src/swarm.py" "$HOME/.local/share/nim-swarm/swarm.py" && chmod +x "$HOME/.local/share/nim-swarm/swarm.py"
+[[ -f "$ROOT/config/litellm.config.yaml" ]] && cp "$ROOT/config/litellm.config.yaml" "$HOME/.config/nim-swarm/config.yaml"
+[[ -f "$ROOT/opencode/agents/swarm.md" ]] && cp "$ROOT/opencode/agents/swarm.md" "$HOME/.config/opencode/agents/swarm.md"
+[[ -f "$ROOT/opencode/commands/swarm.md" ]] && cp "$ROOT/opencode/commands/swarm.md" "$HOME/.config/opencode/commands/swarm.md"
+
+if [[ ! -f "$HOME/.config/nim-swarm/keys.env" ]]; then
+  cp "$ROOT/config/keys.env.example" "$HOME/.config/nim-swarm/keys.env"
+  chmod 600 "$HOME/.config/nim-swarm/keys.env"
+  echo "Created ~/.config/nim-swarm/keys.env — fill in your API keys before starting."
+fi
+
+echo "Installed nim-swarm. Run 'sw' inside any Git repo to open the interactive menu."

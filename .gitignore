@@ -1,0 +1,10 @@
+keys.env
+*.env
+!*.env.example
+opencode.json
+.swarm/
+*.log
+*.pid
+__pycache__/
+*.py[cod]
+.venv/

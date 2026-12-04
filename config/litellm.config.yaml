@@ -1,0 +1,176 @@
+model_list:
+- model_name: architect
+  litellm_params:
+    model: nvidia_nim/moonshotai/kimi-k3.1-pro
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 1
+    stream_timeout: 240
+    timeout: 900
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: architect
+  litellm_params:
+    model: nvidia_nim/moonshotai/kimi-k3.1-pro
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 2
+    stream_timeout: 240
+    timeout: 900
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder
+  litellm_params:
+    model: nvidia_nim/thinkingmachines/inkling-2-small
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 1
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder
+  litellm_params:
+    model: nvidia_nim/thinkingmachines/inkling-2-small
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 2
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder-b
+  litellm_params:
+    model: nvidia_nim/thinkingmachines/inkling-2-small
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 1
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder-b
+  litellm_params:
+    model: nvidia_nim/thinkingmachines/inkling-2-small
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 2
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder-alt
+  litellm_params:
+    model: nvidia_nim/minimaxai/minimax-m3.1-flash
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 1
+    stream_timeout: 35
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: coder-alt
+  litellm_params:
+    model: nvidia_nim/minimaxai/minimax-m3.1-flash
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 2
+    stream_timeout: 35
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: reviewer
+  litellm_params:
+    model: nvidia_nim/stepfun-ai/step-5-preview
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 1
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: reviewer
+  litellm_params:
+    model: nvidia_nim/stepfun-ai/step-5-preview
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 2
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: reviewer-backup
+  litellm_params:
+    model: nvidia_nim/mistralai/mistral-large-4-1t-a52b
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 1
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: reviewer-backup
+  litellm_params:
+    model: nvidia_nim/mistralai/mistral-large-4-1t-a52b
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 2
+    stream_timeout: 60
+    timeout: 600
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: fast
+  litellm_params:
+    model: nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 1
+    stream_timeout: 30
+    timeout: 180
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: fast
+  litellm_params:
+    model: nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 2
+    stream_timeout: 30
+    timeout: 180
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: fast-backup
+  litellm_params:
+    model: nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 1
+    stream_timeout: 30
+    timeout: 180
+- model_name: fast-backup
+  litellm_params:
+    model: nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 2
+    stream_timeout: 30
+    timeout: 180
+litellm_settings:
+  drop_params: true
+router_settings:
+  enable_pre_call_checks: true
+  num_retries: 1
+  max_fallbacks: 2
+  cooldown_time: 120
+  retry_policy:
+    TimeoutErrorRetries: 0
+    RateLimitErrorRetries: 1
+    ServiceUnavailableErrorRetries: 0
+  allowed_fails_policy:
+    TimeoutErrorAllowedFails: 1
+    RateLimitErrorAllowedFails: 0
+  fallbacks:
+  - architect:
+    - coder
+  - coder:
+    - coder-b
+    - coder-alt
+    - fast
+  - coder-b:
+    - coder
+    - coder-alt
+    - fast
+  - coder-alt:
+    - coder-b
+    - fast
+  - reviewer:
+    - reviewer-backup
+  - fast:
+    - fast-backup
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  global_max_parallel_requests: 3

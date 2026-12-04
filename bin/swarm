@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONF_DIR="$HOME/.config/nim-swarm"
+SHARE_DIR="$HOME/.local/share/nim-swarm"
+PROXY_PORT="${SWARM_PROXY_PORT:-4000}"
+PROXY_CFG="${SWARM_PROXY_CONFIG:-$CONF_DIR/config.yaml}"
+PID_FILE="$CONF_DIR/proxy_${PROXY_PORT}.pid"
+LOG_FILE="$CONF_DIR/proxy_${PROXY_PORT}.log"
+HTTP_SCHEME="http"
+PROXY_BASE="${HTTP_SCHEME}://127.0.0.1:${PROXY_PORT}"
+
+if [[ "${https_proxy:-${HTTPS_PROXY:-}}" == "${HTTP_SCHEME}://"* ]]; then
+  unset ALL_PROXY all_proxy
+fi
+export NO_PROXY="127.0.0.1,localhost,::1"
+export no_proxy="127.0.0.1,localhost,::1"
+export LITELLM_LOCAL_MODEL_COST_MAP="True"
+export SWARM_PROXY_PORT="$PROXY_PORT"
+
+if [[ -f "$CONF_DIR/keys.env" ]]; then
+  set -a
+  source "$CONF_DIR/keys.env"
+  set +a
+fi
+
+pick_python() {
+  if python3 -c "import yaml" 2>/dev/null; then
+    echo "python3"
+    return
+  fi
+  local lb lpy
+  lb="$(readlink -f "$(command -v litellm)")"
+  lpy="$(dirname "$lb")/python"
+  echo "$lpy"
+}
+
+ensure_proxy() {
+  if curl --noproxy '*' -sf "${PROXY_BASE}/health/liveliness" >/dev/null 2>&1; then
+    return 0
+  fi
+  local litellm_bin
+  litellm_bin="$(readlink -f "$(command -v litellm)")"
+  echo "Starting LiteLLM proxy on 127.0.0.1:${PROXY_PORT}..."
+  setsid "$litellm_bin" --config "$PROXY_CFG" --host 127.0.0.1 --port "$PROXY_PORT" \
+    </dev/null > "$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+  for _ in $(seq 1 30); do
+    if curl --noproxy '*' -sf "${PROXY_BASE}/health/liveliness" >/dev/null 2>&1; then
+      echo "LiteLLM proxy healthy on 127.0.0.1:${PROXY_PORT}"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: LiteLLM proxy failed to start. Tail of $LOG_FILE:" >&2
+  tail -n 25 "$LOG_FILE" >&2
+  exit 1
+}
+
+ensure_opencode_service() {
+  # Ensure OpenCode v2 background service has LITELLM_MASTER_KEY so live web sessions authenticate
+  local svc_pid
+  svc_pid="$(pgrep -f 'opencode.*service' | head -n1 || true)"
+  if [[ -z "$svc_pid" ]]; then
+    opencode service start >/dev/null 2>&1 || true
+  elif ! tr '\0' '\n' < "/proc/$svc_pid/environ" 2>/dev/null | grep -q '^LITELLM_MASTER_KEY='; then
+    opencode service stop >/dev/null 2>&1 || true
+    opencode service start >/dev/null 2>&1 || true
+  fi
+}
+
+stop_proxy() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    kill "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    echo "Stopped LiteLLM proxy on port $PROXY_PORT (pid $pid)."
+  else
+    echo "No tracked swarm proxy PID on port $PROXY_PORT."
+  fi
+}
+
+interactive_menu() {
+  local py_bin="$1"
+  ensure_proxy
+  echo ""
+  echo "================ NIM SWARM MENU (VS Code / Terminal) ================"
+  if [[ -f "tasks.yaml" ]]; then
+    "$py_bin" "$SHARE_DIR/swarm.py" status
+  else
+    echo "Current folder has no tasks.yaml yet (pick option 9 to initialize)."
+  fi
+  echo ""
+  echo "  1) Open Live Swarm Web Dashboard (clickable buttons + live worker logs)"
+  echo "  2) Open OpenCode Web UI (generate 'opencode pair' link for browser/phone)"
+  echo "  3) Run Parallel Workers (2x: Inkling + MiniMax + CI + Reviewer)"
+  echo "  4) Watch Live Worker Terminals (side-by-side live feed in VS Code)"
+  echo "  5) Launch Interactive Architect (OpenCode TUI in this terminal)"
+  echo "  6) Validate tasks.yaml DAG"
+  echo "  7) Merge Approved -> swarm/integration"
+  echo "  8) Blind Best-of-2 Race on one task"
+  echo "  9) Initialize Repo (SPEC.md + tasks.yaml + .vscode/tasks.json)"
+  echo "  0) Stop Background LiteLLM Proxy"
+  echo "  q) Quit"
+  echo "====================================================================="
+  read -rp "Choose an option [1]: " choice
+  choice="${choice:-1}"
+  case "$choice" in
+    1) exec "$py_bin" "$SHARE_DIR/swarm.py" ui ;;
+    2) ensure_opencode_service; exec opencode pair ;;
+    3) ensure_opencode_service; exec "$py_bin" "$SHARE_DIR/swarm.py" run --max-workers 2 ;;
+    4) exec "$py_bin" "$SHARE_DIR/swarm.py" watch ;;
+    5) ensure_opencode_service; exec opencode ;;
+    6) exec "$py_bin" "$SHARE_DIR/swarm.py" validate ;;
+    7) exec "$py_bin" "$SHARE_DIR/swarm.py" merge ;;
+    8) read -rp "Enter Task ID (e.g. TASK-001): " tid; ensure_opencode_service; exec "$py_bin" "$SHARE_DIR/swarm.py" race "$tid" ;;
+    9) exec "$py_bin" "$SHARE_DIR/swarm.py" init ;;
+    0) stop_proxy ;;
+    q|Q) exit 0 ;;
+    *) echo "Invalid option."; exit 1 ;;
+  esac
+}
+
+CMD="${1:-menu}"
+shift || true
+PY_BIN="$(pick_python)"
+
+case "$CMD" in
+  menu|start)
+    interactive_menu "$PY_BIN"
+    ;;
+  ui)
+    ensure_proxy
+    ensure_opencode_service
+    exec "$PY_BIN" "$SHARE_DIR/swarm.py" ui "$@"
+    ;;
+  pair)
+    ensure_proxy
+    ensure_opencode_service
+    exec opencode pair "$@"
+    ;;
+  arch)
+    ensure_proxy
+    ensure_opencode_service
+    exec opencode "$@"
+    ;;
+  watch)
+    exec "$PY_BIN" "$SHARE_DIR/swarm.py" watch
+    ;;
+  run|race)
+    ensure_proxy
+    ensure_opencode_service
+    exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@"
+    ;;
+  init|validate|status|merge)
+    exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@"
+    ;;
+  proxy-start)
+    ensure_proxy
+    ;;
+  proxy-stop)
+    stop_proxy
+    ;;
+  help|-h|--help)
+    echo "Just run 'sw' for the interactive menu, or 'sw ui' for the browser dashboard."
+    ;;
+  *)
+    echo "Unknown command: $CMD (just run 'sw' for the interactive menu)" >&2
+    exit 1
+    ;;
+esac
