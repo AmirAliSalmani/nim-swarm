@@ -58,7 +58,6 @@ ensure_proxy() {
 }
 
 ensure_opencode_service() {
-  # Ensure OpenCode v2 background service has LITELLM_MASTER_KEY so live web sessions authenticate
   local svc_pid
   svc_pid="$(pgrep -f 'opencode.*service' | head -n1 || true)"
   if [[ -z "$svc_pid" ]]; then
@@ -85,25 +84,25 @@ interactive_menu() {
   local py_bin="$1"
   ensure_proxy
   echo ""
-  echo "================ NIM SWARM MENU (VS Code / Terminal) ================"
+  echo "================ NIM SWARM v1.5 MENU ================"
   if [[ -f "tasks.yaml" ]]; then
     "$py_bin" "$SHARE_DIR/swarm.py" status
   else
-    echo "Current folder has no tasks.yaml yet (pick option 9 to initialize)."
+    echo "No tasks.yaml here yet (pick option 9 to initialize)."
   fi
   echo ""
-  echo "  1) Open Live Swarm Web Dashboard (clickable buttons + live worker logs)"
-  echo "  2) Open OpenCode Web UI (generate 'opencode pair' link for browser/phone)"
-  echo "  3) Run Parallel Workers (2x: Inkling + MiniMax + CI + Reviewer)"
-  echo "  4) Watch Live Worker Terminals (side-by-side live feed in VS Code)"
-  echo "  5) Launch Interactive Architect (OpenCode TUI in this terminal)"
-  echo "  6) Validate tasks.yaml DAG"
-  echo "  7) Merge Approved -> swarm/integration"
-  echo "  8) Blind Best-of-2 Race on one task"
+  echo "  1) Open Project Control Center (:4099 — Tasks, Diffs, Events, Skills)"
+  echo "  2) Open OpenCode Web UI (generate 'opencode pair' link)"
+  echo "  3) Run Parallel Workers (2x: Account A + Account B + Escalation + Review)"
+  echo "  4) Watch Live Worker Terminals"
+  echo "  5) Launch Swarm Architect (OpenCode --agent swarm)"
+  echo "  6) Index & List Skills (/home/atsushi/.agents/)"
+  echo "  7) Validate tasks.yaml DAG + Skills"
+  echo "  8) Merge Approved -> swarm/integration (+ Final Acceptance)"
   echo "  9) Initialize Repo (SPEC.md + tasks.yaml + .vscode/tasks.json)"
   echo "  0) Stop Background LiteLLM Proxy"
   echo "  q) Quit"
-  echo "====================================================================="
+  echo "====================================================="
   read -rp "Choose an option [1]: " choice
   choice="${choice:-1}"
   case "$choice" in
@@ -111,10 +110,10 @@ interactive_menu() {
     2) ensure_opencode_service; exec opencode pair ;;
     3) ensure_opencode_service; exec "$py_bin" "$SHARE_DIR/swarm.py" run --max-workers 2 ;;
     4) exec "$py_bin" "$SHARE_DIR/swarm.py" watch ;;
-    5) ensure_opencode_service; exec opencode ;;
-    6) exec "$py_bin" "$SHARE_DIR/swarm.py" validate ;;
-    7) exec "$py_bin" "$SHARE_DIR/swarm.py" merge ;;
-    8) read -rp "Enter Task ID (e.g. TASK-001): " tid; ensure_opencode_service; exec "$py_bin" "$SHARE_DIR/swarm.py" race "$tid" ;;
+    5) ensure_opencode_service; exec opencode --agent swarm ;;
+    6) exec "$py_bin" "$SHARE_DIR/swarm.py" skills ;;
+    7) exec "$py_bin" "$SHARE_DIR/swarm.py" validate ;;
+    8) exec "$py_bin" "$SHARE_DIR/swarm.py" merge ;;
     9) exec "$py_bin" "$SHARE_DIR/swarm.py" init ;;
     0) stop_proxy ;;
     q|Q) exit 0 ;;
@@ -127,46 +126,15 @@ shift || true
 PY_BIN="$(pick_python)"
 
 case "$CMD" in
-  menu|start)
-    interactive_menu "$PY_BIN"
-    ;;
-  ui)
-    ensure_proxy
-    ensure_opencode_service
-    exec "$PY_BIN" "$SHARE_DIR/swarm.py" ui "$@"
-    ;;
-  pair)
-    ensure_proxy
-    ensure_opencode_service
-    exec opencode pair "$@"
-    ;;
-  arch)
-    ensure_proxy
-    ensure_opencode_service
-    exec opencode "$@"
-    ;;
-  watch)
-    exec "$PY_BIN" "$SHARE_DIR/swarm.py" watch
-    ;;
-  run|race)
-    ensure_proxy
-    ensure_opencode_service
-    exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@"
-    ;;
-  init|validate|status|merge)
-    exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@"
-    ;;
-  proxy-start)
-    ensure_proxy
-    ;;
-  proxy-stop)
-    stop_proxy
-    ;;
-  help|-h|--help)
-    echo "Just run 'sw' for the interactive menu, or 'sw ui' for the browser dashboard."
-    ;;
-  *)
-    echo "Unknown command: $CMD (just run 'sw' for the interactive menu)" >&2
-    exit 1
-    ;;
+  menu|start) interactive_menu "$PY_BIN" ;;
+  ui)         ensure_proxy; ensure_opencode_service; exec "$PY_BIN" "$SHARE_DIR/swarm.py" ui "$@" ;;
+  pair)       ensure_proxy; ensure_opencode_service; exec opencode pair "$@" ;;
+  arch)       ensure_proxy; ensure_opencode_service; exec opencode --agent swarm "$@" ;;
+  watch)      exec "$PY_BIN" "$SHARE_DIR/swarm.py" watch ;;
+  run|race)   ensure_proxy; ensure_opencode_service; exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@" ;;
+  init|skills|validate|status|merge|pause|resume|approve|retry)
+              exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@" ;;
+  proxy-start) ensure_proxy ;;
+  proxy-stop)  stop_proxy ;;
+  *) echo "Unknown command: $CMD (run 'sw' for menu)" >&2; exit 1 ;;
 esac

@@ -3,9 +3,10 @@ set -euo pipefail
 
 CONF_DIR="$HOME/.config/nim-swarm"
 PROXY_PORT="${SWARM_PROXY_PORT:-4000}"
+H="http"
+PROXY_BASE="${H}://127.0.0.1:${PROXY_PORT}"
 
-# Normalize desktop proxy env (avoid localhost proxy loop & httpx socks:// crash)
-if [[ "${https_proxy:-${HTTPS_PROXY:-}}" == http://* ]]; then
+if [[ "${https_proxy:-${HTTPS_PROXY:-}}" == "${H}://"* ]]; then
   unset ALL_PROXY all_proxy
 fi
 export NO_PROXY="127.0.0.1,localhost,::1"
@@ -26,34 +27,43 @@ if [[ -z "${LITELLM_MASTER_KEY:-}" ]]; then
 fi
 
 ensure_proxy() {
-  if curl --noproxy '*' -sf "http://127.0.0.1:${PROXY_PORT}/health/liveliness" >/dev/null 2>&1; then
+  if curl --noproxy '*' -sf "${PROXY_BASE}/health/liveliness" >/dev/null 2>&1; then
     return 0
+  fi
+  if systemctl --user list-unit-files 2>/dev/null | grep -q 'nim-swarm-proxy.service'; then
+    systemctl --user restart nim-swarm-proxy.service
+    for _ in $(seq 1 25); do
+      curl --noproxy '*' -sf "${PROXY_BASE}/health/liveliness" >/dev/null 2>&1 && return 0
+      sleep 1
+    done
   fi
   if command -v swarm >/dev/null 2>&1; then
     swarm proxy-start
-  elif systemctl --user list-unit-files 2>/dev/null | grep -q 'nim-swarm-proxy.service'; then
-    systemctl --user start nim-swarm-proxy.service
-    for _ in $(seq 1 20); do
-      curl --noproxy '*' -sf "http://127.0.0.1:${PROXY_PORT}/health/liveliness" >/dev/null 2>&1 && return 0
-      sleep 1
-    done
-  else
-    echo "ERROR: LiteLLM proxy is not listening on 127.0.0.1:${PROXY_PORT}. Start it with 'sw' first." >&2
-    exit 1
+    return 0
   fi
+  echo "ERROR: LiteLLM proxy is not listening on 127.0.0.1:${PROXY_PORT}." >&2
+  exit 1
 }
 
 smoke_test() {
   ensure_proxy
-  echo "Testing Anthropic /v1/messages -> LiteLLM (127.0.0.1:${PROXY_PORT}) -> NVIDIA NIM (coder)..."
-  local resp
-  resp="$(curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}" \
-    "http://127.0.0.1:${PROXY_PORT}/v1/messages" \
+  echo "-- Non-stream /v1/messages (x-api-key) --"
+  curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+    "${PROXY_BASE}/v1/messages" \
     -H "Content-Type: application/json" \
+    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
+    -H "anthropic-version: 2023-06-01" \
+    -d '{"model":"coder","max_tokens":32,"messages":[{"role":"user","content":"Reply with the single word OK."}]}'
+  echo ""
+  echo "-- Stream /v1/messages (x-api-key + Bearer) --"
+  curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+    "${PROXY_BASE}/v1/messages" \
+    -H "Content-Type: application/json" \
+    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
     -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
     -H "anthropic-version: 2023-06-01" \
-    -d '{"model":"coder","max_tokens":64,"messages":[{"role":"user","content":"Reply with the single word OK."}]}')"
-  echo "$resp"
+    -d '{"model":"coder","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"Reply OK"}]}' | head -c 500
+  echo ""
 }
 
 MAIN_MODEL="coder"
@@ -61,59 +71,39 @@ EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --architect|-a)
-      MAIN_MODEL="architect"
-      shift
-      ;;
-    --coder|-c)
-      MAIN_MODEL="coder"
-      shift
-      ;;
-    --coder-alt|-b)
-      MAIN_MODEL="coder-alt"
-      shift
-      ;;
-    --smoke)
-      smoke_test
-      exit 0
-      ;;
+    --architect|-a) MAIN_MODEL="architect"; shift ;;
+    --coder|-c)     MAIN_MODEL="coder"; shift ;;
+    --coder-b|-b)   MAIN_MODEL="coder-b"; shift ;;
+    --coder-alt)    MAIN_MODEL="coder-alt"; shift ;;
+    --smoke)        smoke_test; exit 0 ;;
     --help-cs)
-      cat << 'HELPEOF'
-Usage: cs [cswarm options] [normal claude code args...]
-  cs                     Launch Claude Code on NIM Swarm (default main: coder / Inkling 2 Small)
-  cs --architect         Launch with Kimi K3.1 Pro as main model
-  cs --coder-alt         Launch with MiniMax M3.1 Flash (Account B) as main model
-  cs --smoke             Verify LiteLLM /v1/messages -> NVIDIA NIM connectivity
-  cs --permission-mode auto   Start in Auto mode (ideal for /goal and /loop)
-HELPEOF
+      echo "Usage: cs [--architect|--coder|--coder-b|--coder-alt|--smoke] [claude args...]"
       exit 0
       ;;
-    *)
-      EXTRA_ARGS+=("$1")
-      shift
-      ;;
+    *) EXTRA_ARGS+=("$1"); shift ;;
   esac
 done
 
 if ! command -v claude >/dev/null 2>&1; then
-  echo "ERROR: 'claude' CLI not found on PATH. Install Claude Code first." >&2
+  echo "ERROR: 'claude' CLI not found on PATH." >&2
   exit 1
 fi
 
 ensure_proxy
 
-# Scope LiteLLM routing strictly to this Claude Code process (leaves normal 'claude' untouched)
-unset ANTHROPIC_API_KEY
-export ANTHROPIC_BASE_URL="http://127.0.0.1:${PROXY_PORT}"
+# Export BOTH ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN so Claude Code never sends a
+# cached billing key that triggers LiteLLM Virtual Key DB lookup ("400 No connected db.")
+export ANTHROPIC_BASE_URL="${PROXY_BASE}"
+export ANTHROPIC_API_KEY="${LITELLM_MASTER_KEY}"
 export ANTHROPIC_AUTH_TOKEN="${LITELLM_MASTER_KEY}"
 export ANTHROPIC_MODEL="${MAIN_MODEL}"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="architect"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="coder"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="reviewer"
 export ANTHROPIC_SMALL_FAST_MODEL="reviewer"
-export CLAUDE_CODE_SUBAGENT_MODEL="coder-alt"
+export CLAUDE_CODE_SUBAGENT_MODEL="coder-b"
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | /goal-eval=reviewer(Acct B)"
+echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | subagent=coder-b(Acct B) | /goal-eval=reviewer(Acct B)"
 exec claude "${EXTRA_ARGS[@]}"

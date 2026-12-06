@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lean Reliable v1 Multi-Agent Dispatcher + Live Web Dashboard + VS Code Integration."""
+"""NIM Swarm v1.5 — Skill-Aware Multi-Agent Dispatcher + Project Control Center."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,12 +44,15 @@ VALID_STATUSES = {
     "READY",
     "RUNNING",
     "CHANGES_REQUIRED",
+    "AWAITING_APPROVAL",
     "APPROVED",
     "INTEGRATED",
     "NEEDS_REVIEW",
     "NEEDS_HUMAN",
     "FAILED",
 }
+
+VALID_RISKS = {"low", "medium", "high"}
 
 REQUIRED_REVIEW_KEYS = {
     "status",
@@ -106,6 +110,30 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+
+
+def emit_event(repo: Path, event: str, **fields: Any) -> None:
+    rec: dict[str, Any] = {"timestamp": utc_now(), "event": event}
+    rec.update(fields)
+    append_jsonl(repo / SWARM_DIR_NAME / "events.jsonl", rec)
+
+
+def read_control(repo: Path) -> dict[str, Any]:
+    p = repo / SWARM_DIR_NAME / "control.json"
+    if not p.exists():
+        return {"paused": False}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {"paused": False}
+
+
+def set_paused(repo: Path, paused: bool) -> None:
+    atomic_write_text(
+        repo / SWARM_DIR_NAME / "control.json",
+        json.dumps({"paused": paused, "updated_at": utc_now()}, indent=2) + "\n",
+    )
+    emit_event(repo, "RUN_PAUSED" if paused else "RUN_RESUMED")
 
 
 def run_cmd(
@@ -184,6 +212,210 @@ def throttle_aggregate_rpm(max_rpm: int = 30) -> None:
         REQUEST_TIMESTAMPS.append(time.monotonic())
 
 
+# ==================== SKILL REGISTRY & LAZY LOADER ====================
+
+def skill_search_roots() -> list[Path]:
+    raw_dirs: list[str] = []
+    extra = os.environ.get("SWARM_EXTRA_SKILLS_DIR", "")
+    if extra:
+        raw_dirs.extend([d for d in extra.split(":") if d.strip()])
+    env_dirs = os.environ.get("SWARM_SKILLS_DIRS", "")
+    if env_dirs:
+        raw_dirs.extend([d for d in env_dirs.split(":") if d.strip()])
+    else:
+        raw_dirs.extend([
+            str(Path.home() / ".agents"),
+            str(Path.home() / ".claude" / "skills"),
+            str(Path.home() / ".config" / "opencode" / "skills"),
+        ])
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for d in raw_dirs:
+        p = Path(d).expanduser()
+        if p.is_dir():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(rp)
+    return roots
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    if not text.startswith("---"):
+        return {}, text
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.DOTALL)
+    if not m:
+        return {}, text
+    raw_fm, body = m.group(1), m.group(2)
+    try:
+        meta = yaml.safe_load(raw_fm)
+        if isinstance(meta, dict):
+            return meta, body
+    except Exception:
+        pass
+    # Fallback line parser if frontmatter contains unquoted colons
+    meta = {}
+    for ln in raw_fm.splitlines():
+        if ":" in ln and not ln.startswith((" ", "\t", "-")):
+            k, v = ln.split(":", 1)
+            meta[k.strip()] = v.strip().strip('"').strip("'")
+    return meta, body
+
+
+def scan_skills() -> dict[str, Any]:
+    """Level 1 Discovery: build compact metadata catalog without loading bodies into prompts."""
+    roots = skill_search_roots()
+    skills: dict[str, dict[str, Any]] = {}
+    duplicates: list[dict[str, str]] = []
+    skip_dirs = {".git", "node_modules", ".venv", "__pycache__", ".swarm"}
+
+    def register_skill_file(md_path: Path, root: Path) -> None:
+        try:
+            content = md_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        meta, body = parse_frontmatter(content)
+        is_skill_md = md_path.name.lower() == "skill.md"
+        if not is_skill_md and not (meta.get("name") and meta.get("description")):
+            return
+        name = str(meta.get("name") or (md_path.parent.name if is_skill_md else md_path.stem)).strip()
+        if not name:
+            return
+        desc = str(meta.get("description") or "").strip()
+        if not desc:
+            for ln in body.splitlines():
+                s = ln.strip().lstrip("#").strip()
+                if s:
+                    desc = s[:180]
+                    break
+        desc = re.sub(r"\s+", " ", desc)[:220]
+        vhash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+
+        # Discover sibling resource files (lazy references/scripts/templates)
+        resources: list[str] = []
+        if is_skill_md:
+            base = md_path.parent
+            for sub in sorted(base.rglob("*")):
+                if sub.is_file() and sub != md_path and not any(part in skip_dirs for part in sub.parts):
+                    resources.append(str(sub.relative_to(base)))
+                if len(resources) >= 20:
+                    break
+
+        entry = {
+            "name": name,
+            "description": desc,
+            "path": str(md_path),
+            "source_root": str(root),
+            "version_hash": vhash,
+            "dependencies": list(meta.get("dependencies") or []) if isinstance(meta.get("dependencies"), list) else [],
+            "conflicts": list(meta.get("conflicts") or []) if isinstance(meta.get("conflicts"), list) else [],
+            "risk": str(meta.get("risk") or "low").lower(),
+            "resources": resources,
+        }
+        if name in skills:
+            duplicates.append({"name": name, "kept": skills[name]["path"], "ignored": str(md_path)})
+        else:
+            skills[name] = entry
+
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+            dp = Path(dirpath)
+            if "SKILL.md" in filenames:
+                register_skill_file(dp / "SKILL.md", root)
+                continue
+            for fn in sorted(filenames):
+                if fn.endswith(".md") and fn.lower() not in ("readme.md", "license.md", "changelog.md"):
+                    register_skill_file(dp / fn, root)
+
+    return {
+        "updated_at": utc_now(),
+        "roots": [str(r) for r in roots],
+        "count": len(skills),
+        "skills": dict(sorted(skills.items())),
+        "duplicates": duplicates,
+    }
+
+
+def save_skills_catalog(repo: Path | None, catalog: dict[str, Any]) -> Path:
+    if repo is not None:
+        out = repo / SWARM_DIR_NAME / "skills_catalog.json"
+    else:
+        out = Path.home() / ".config" / "nim-swarm" / "skills_catalog.json"
+    atomic_write_text(out, json.dumps(catalog, indent=2) + "\n")
+    return out
+
+
+def load_task_skills(
+    repo: Path,
+    task: dict[str, Any],
+    catalog: dict[str, Any],
+    max_skills: int = 3,
+    max_chars_per_skill: int = 10000,
+) -> tuple[str, list[dict[str, str]], list[str]]:
+    """Level 3 Lazy Loading: load ONLY the skills assigned to this task."""
+    requested = [str(s).strip() for s in (task.get("skills") or []) if str(s).strip()]
+    if not requested:
+        return "", [], []
+
+    skill_map = catalog.get("skills") or {}
+    selected: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    # Resolve requested skills + declared dependencies (bounded to max_skills)
+    queue = list(requested)
+    seen: set[str] = set()
+    while queue and len(selected) < max_skills:
+        sname = queue.pop(0)
+        if sname in seen:
+            continue
+        seen.add(sname)
+        entry = skill_map.get(sname)
+        if not entry:
+            warnings.append(f"Requested skill '{sname}' not found in registry.")
+            continue
+        selected.append(entry)
+        for dep in entry.get("dependencies") or []:
+            if dep not in seen and dep in skill_map:
+                queue.append(dep)
+
+    if len(requested) > max_skills:
+        warnings.append(f"Capped skills at {max_skills}; ignored extra: {requested[max_skills:]}")
+
+    # Check declared conflicts
+    sel_names = {s["name"] for s in selected}
+    for s in selected:
+        for c in s.get("conflicts") or []:
+            if c in sel_names:
+                warnings.append(f"Conflict declared between skills '{s['name']}' and '{c}'.")
+
+    sections: list[str] = []
+    loaded_meta: list[dict[str, str]] = []
+    for s in selected:
+        p = Path(s["path"])
+        try:
+            _, body = parse_frontmatter(p.read_text(encoding="utf-8", errors="replace"))
+        except OSError as e:
+            warnings.append(f"Failed reading skill '{s['name']}': {e}")
+            continue
+        body = body.strip()
+        if len(body) > max_chars_per_skill:
+            body = body[:max_chars_per_skill] + f"\n\n[Truncated at {max_chars_per_skill} chars; read full file at {p} if needed]"
+        res_note = ""
+        if s.get("resources"):
+            res_note = f"\nAvailable lazy resource files in {p.parent}: {', '.join(s['resources'][:10])}"
+        sections.append(f"### SKILL: {s['name']} (hash={s['version_hash']})\n{body}{res_note}")
+        loaded_meta.append({"name": s["name"], "version_hash": s["version_hash"], "path": s["path"]})
+        emit_event(repo, "SKILL_LOADED", task_id=task["id"], skill=s["name"], version_hash=s["version_hash"])
+
+    block = ""
+    if sections:
+        block = "\n\n## ASSIGNED SKILLS (Follow these guidelines for this task)\n" + "\n\n".join(sections)
+    return block, loaded_meta, warnings
+
+
+# ==================== TASK DAG & VALIDATION ====================
+
 def load_tasks_doc(repo: Path) -> dict[str, Any]:
     path = repo / TASKS_FILE_NAME
     if not path.exists():
@@ -237,10 +469,11 @@ def scopes_overlap(scope_a: list[str], scope_b: list[str]) -> list[tuple[str, st
     return overlaps
 
 
-def validate_tasks_doc(doc: dict[str, Any]) -> list[str]:
+def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = None) -> list[str]:
     errors: list[str] = []
     tasks = doc.get("tasks") or []
     by_id: dict[str, dict[str, Any]] = {}
+    known_skills = set((catalog or {}).get("skills", {}).keys())
 
     for idx, t in enumerate(tasks):
         if not isinstance(t, dict):
@@ -260,6 +493,13 @@ def validate_tasks_doc(doc: dict[str, Any]) -> list[str]:
         st = t.get("status", "READY")
         if st not in VALID_STATUSES:
             errors.append(f"{tid}: invalid status '{st}'.")
+        rk = str(t.get("risk", "medium")).lower()
+        if rk not in VALID_RISKS:
+            errors.append(f"{tid}: invalid risk '{rk}' (expected low|medium|high).")
+        if catalog is not None:
+            for sk in t.get("skills") or []:
+                if sk not in known_skills:
+                    errors.append(f"{tid}: unknown skill '{sk}' (run 'sw skills' to see valid names).")
 
     in_deg = {tid: 0 for tid in by_id}
     adj: dict[str, list[str]] = {tid: [] for tid in by_id}
@@ -305,6 +545,8 @@ def validate_tasks_doc(doc: dict[str, Any]) -> list[str]:
                 errors.append(f"Parallel write_scope collision between {a} and {b}: {ov}.")
     return errors
 
+
+# ==================== GIT, VERIFICATION & OPENCODE ====================
 
 def collect_modified_files(wt: Path, base_commit: str) -> list[str]:
     files: set[str] = set()
@@ -481,13 +723,25 @@ def commit_worktree_changes(wt: Path, message: str) -> str:
 
 
 def opencode_run_cmd(model_alias: str, title: str, prompt: str) -> list[str]:
-    """Use shared OpenCode v2 background service by default so sessions appear live in Web UI."""
     cmd = ["opencode", "run", "--auto", "--title", title, "--model", f"nim-proxy/{model_alias}", "--format", "json"]
     if os.environ.get("SWARM_STANDALONE") == "1":
         cmd.insert(2, "--standalone")
         cmd.insert(3, "--archived")
     cmd.append(prompt)
     return cmd
+
+
+def choose_model_for_attempt(task: dict[str, Any], lane_model: str, attempt: int) -> tuple[str, bool]:
+    """Automatic escalation: Attempt 1 uses lane model, Attempt 2 escalates to architect, Attempt 3+ to coder-alt."""
+    if attempt == 1:
+        return str(task.get("preferred_model") or lane_model), False
+    if attempt == 2:
+        prev = str(task.get("assigned_model") or lane_model)
+        nxt = "architect" if prev != "architect" else "coder-alt"
+        return nxt, (nxt != prev)
+    prev = str(task.get("assigned_model") or lane_model)
+    nxt = "coder-alt" if prev != "coder-alt" else "coder"
+    return nxt, (nxt != prev)
 
 
 def call_litellm_json(
@@ -567,6 +821,7 @@ def run_independent_review(
     user_prompt = (
         f"## SPEC.md\n{spec_text[:12000]}\n\n"
         f"## TASK {task['id']}: {task['title']}\n"
+        f"Risk: {task.get('risk', 'medium')}\n"
         f"Acceptance criteria:\n{json.dumps(task.get('acceptance_criteria', []), indent=2)}\n"
         f"Allowed write_scope:\n{json.dumps(task.get('write_scope', []), indent=2)}\n\n"
         f"## VERIFIED DIFF\n```diff\n{diff_text[:28000]}\n```\n\n"
@@ -608,11 +863,12 @@ def execute_single_task(
     repo: Path,
     doc: dict[str, Any],
     task: dict[str, Any],
-    model_alias: str,
+    lane_model: str,
     base_commit: str,
     port: int,
     token: str,
     worker_label: str,
+    catalog: dict[str, Any],
     skip_review: bool = False,
 ) -> dict[str, Any]:
     tid = task["id"]
@@ -620,23 +876,36 @@ def execute_single_task(
     wt = worktree_path_for(repo, tid.lower())
     max_attempts = int(task.get("max_attempts") or 3)
     attempt = int(task.get("attempts") or 0) + 1
+    risk = str(task.get("risk") or "medium").lower()
+    model_alias, escalated = choose_model_for_attempt(task, lane_model, attempt)
+
     task["attempts"] = attempt
     task["status"] = "RUNNING"
     task["branch"] = branch
+    task["base_commit"] = base_commit
     task["assigned_model"] = model_alias
     task["started_at"] = utc_now()
     save_tasks_doc(repo, doc)
 
+    if escalated:
+        emit_event(repo, "TASK_ESCALATED", task_id=tid, attempt=attempt, model=model_alias)
+    emit_event(repo, "TASK_STARTED", task_id=tid, attempt=attempt, worker=worker_label, model=model_alias, risk=risk)
+
     prepare_worktree(repo, wt, branch, base_commit, reset=(attempt == 1))
+
+    skill_block, loaded_skills, skill_warnings = load_task_skills(repo, task, catalog)
+    for w in skill_warnings:
+        print(f"[{tid}] SKILL WARNING: {w}", flush=True)
 
     spec_excerpt = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else ""
     prior_feedback = task.get("last_feedback") or ""
     prompt = (
         f"You are executing task {tid}: {task['title']}.\n"
-        f"Contract version: {doc.get('contract_version', 1)}.\n\n"
+        f"Contract version: {doc.get('contract_version', 1)} | Risk: {risk}.\n\n"
         f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
         f"Acceptance criteria:\n"
         + "\n".join(f"- {c}" for c in task.get("acceptance_criteria", []))
+        + skill_block
         + "\n\nSTRICT RULES:\n"
         f"1. You may ONLY create or modify files matching write_scope: {json.dumps(task['write_scope'])}.\n"
         f"2. Do NOT modify SPEC.md, tasks.yaml, opencode.json, or any file outside write_scope.\n"
@@ -666,7 +935,6 @@ def execute_single_task(
         timed_out = True
         oc_rc = 124
 
-    # Fallback once to standalone if shared OpenCode background service wasn't reachable
     if not timed_out and oc_rc != 0 and "--standalone" not in cmd and jsonl_log.stat().st_size == 0:
         cmd_fb = [
             "opencode", "run", "--standalone", "--auto", "--archived",
@@ -699,31 +967,41 @@ def execute_single_task(
     if timed_out:
         task["last_feedback"] = f"Worker timed out after {oc_timeout}s."
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "TASK_TIMEOUT", task_id=tid, attempt=attempt, model=model_alias)
     elif not scope_ok:
         task["last_feedback"] = f"REJECTED: Unauthorized files outside write_scope: {unauthorized}. Worktree reset."
         prepare_worktree(repo, wt, branch, base_commit, reset=True)
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "SCOPE_REJECTED", task_id=tid, attempt=attempt, unauthorized=unauthorized)
     elif not changed_files:
         task["last_feedback"] = f"REJECTED: Worker produced no file changes (last_error={oc_stats.get('last_error')})."
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "TASK_EMPTY", task_id=tid, attempt=attempt)
     else:
         tests_passed, ci_log, fail_sig = run_verify_cmds(wt, task["verify_cmds"])
         if not tests_passed:
             prev_sig = task.get("last_fail_sig")
             task["last_fail_sig"] = fail_sig
             task["last_feedback"] = f"Deterministic verification failed:\n{ci_log[-3000:]}"
+            emit_event(repo, "TESTS_FAILED", task_id=tid, attempt=attempt, fail_sig=fail_sig)
             if prev_sig and prev_sig == fail_sig:
                 task["last_feedback"] += "\n[NO-PROGRESS DETECTOR]: Identical failure repeated. Escalating."
                 task["status"] = "NEEDS_HUMAN"
+                emit_event(repo, "NO_PROGRESS_HALT", task_id=tid, attempt=attempt, fail_sig=fail_sig)
             else:
                 task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
         else:
-            commit_hash = commit_worktree_changes(wt, f"{tid}: {task['title']} (attempt {attempt})")
+            emit_event(repo, "TESTS_PASSED", task_id=tid, attempt=attempt)
+            skill_tags = ",".join(s["name"] for s in loaded_skills) or "none"
+            commit_msg = f"{tid}: {task['title']} (attempt {attempt}, model={model_alias}, skills={skill_tags})"
+            commit_hash = commit_worktree_changes(wt, commit_msg)
             task["commit_hash"] = commit_hash
             task["last_fail_sig"] = ""
+            emit_event(repo, "COMMIT_CREATED", task_id=tid, commit=commit_hash[:8], model=model_alias)
+
             if skip_review:
-                task["status"] = "APPROVED"
                 review_status = "SKIPPED"
+                task["status"] = "AWAITING_APPROVAL" if risk == "high" else "APPROVED"
             else:
                 diff_res = run_cmd(["git", "diff", f"{base_commit}..{commit_hash}"], cwd=wt, timeout=30)
                 review_status, review_payload, review_meta = run_independent_review(
@@ -731,14 +1009,21 @@ def execute_single_task(
                 )
                 task["review"] = review_payload or {"error": review_meta.get("error")}
                 if review_status == "APPROVE":
-                    task["status"] = "APPROVED"
+                    if risk == "high":
+                        task["status"] = "AWAITING_APPROVAL"
+                        emit_event(repo, "APPROVAL_REQUIRED", task_id=tid, commit=commit_hash[:8], risk=risk)
+                    else:
+                        task["status"] = "APPROVED"
+                        emit_event(repo, "REVIEW_APPROVED", task_id=tid, commit=commit_hash[:8], reviewer=review_meta.get("actual_model"))
                     task["last_feedback"] = ""
                 elif review_status == "NEEDS_REVIEW":
                     task["status"] = "NEEDS_REVIEW"
                     task["last_feedback"] = f"Independent reviewer unavailable: {review_meta.get('error')}"
+                    emit_event(repo, "REVIEW_UNAVAILABLE", task_id=tid, error=review_meta.get("error"))
                 else:
                     task["last_feedback"] = json.dumps(review_payload, indent=2)
                     task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+                    emit_event(repo, "REVIEW_REJECTED", task_id=tid, attempt=attempt, blocking=(review_payload or {}).get("blocking", []))
 
     save_tasks_doc(repo, doc)
 
@@ -748,6 +1033,10 @@ def execute_single_task(
         "attempt": attempt,
         "worker": worker_label,
         "logical_model": model_alias,
+        "escalated": escalated,
+        "risk": risk,
+        "skills_used": [s["name"] for s in loaded_skills],
+        "skill_hashes": {s["name"]: s["version_hash"] for s in loaded_skills},
         "oc_exit_code": oc_rc,
         "timed_out": timed_out,
         "total_seconds": total_sec,
@@ -769,14 +1058,15 @@ def execute_single_task(
     }
     append_jsonl(repo / SWARM_DIR_NAME / "metrics.jsonl", metric)
     print(
-        f"[{tid}] attempt={attempt} worker={worker_label} ({model_alias}) | "
-        f"time={total_sec}s | scope={'OK' if scope_ok else 'FAIL'} | "
-        f"tests={'PASS' if tests_passed else 'FAIL'} | review={review_status} | "
-        f"status={task['status']}",
+        f"[{tid}] att={attempt} {worker_label} ({model_alias}{'*ESC' if escalated else ''}) | "
+        f"skills={metric['skills_used']} | {total_sec}s | scope={'OK' if scope_ok else 'FAIL'} | "
+        f"tests={'PASS' if tests_passed else 'FAIL'} | review={review_status} | status={task['status']}",
         flush=True,
     )
     return metric
 
+
+# ==================== CLI COMMANDS ====================
 
 def write_vscode_tasks(repo: Path, force: bool = False) -> None:
     vs_path = repo / ".vscode" / "tasks.json"
@@ -785,64 +1075,14 @@ def write_vscode_tasks(repo: Path, force: bool = False) -> None:
     tasks_cfg = {
         "version": "2.0.0",
         "tasks": [
-            {
-                "label": "Swarm: Open Live Web Dashboard",
-                "type": "shell",
-                "command": "sw ui",
-                "isBackground": True,
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-                "group": {"kind": "build", "isDefault": True},
-            },
-            {
-                "label": "Swarm: Interactive Menu (No Memorizing)",
-                "type": "shell",
-                "command": "sw",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-            },
-            {
-                "label": "Swarm: Run Parallel Workers (2x)",
-                "type": "shell",
-                "command": "sw run --max-workers 2",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-            },
-            {
-                "label": "Swarm: Watch Live Worker Terminals",
-                "type": "shell",
-                "command": "sw watch",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-            },
-            {
-                "label": "Swarm: Open OpenCode Web UI (Pair Link)",
-                "type": "shell",
-                "command": "sw pair",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-            },
-            {
-                "label": "Swarm: Interactive Architect (OpenCode)",
-                "type": "shell",
-                "command": "sw arch",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "dedicated"},
-            },
-            {
-                "label": "Swarm: Validate tasks.yaml DAG",
-                "type": "shell",
-                "command": "sw validate",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "shared"},
-            },
-            {
-                "label": "Swarm: Merge Approved -> swarm/integration",
-                "type": "shell",
-                "command": "sw merge",
-                "problemMatcher": [],
-                "presentation": {"reveal": "always", "panel": "shared"},
-            },
+            {"label": "Swarm: Open Project Control Center (:4099)", "type": "shell", "command": "sw ui", "isBackground": True, "problemMatcher": [], "presentation": {"reveal": "always", "panel": "dedicated"}, "group": {"kind": "build", "isDefault": True}},
+            {"label": "Swarm: Interactive Menu", "type": "shell", "command": "sw", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "dedicated"}},
+            {"label": "Swarm: Run Parallel Workers (2x)", "type": "shell", "command": "sw run --max-workers 2", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "dedicated"}},
+            {"label": "Swarm: Watch Live Workers", "type": "shell", "command": "sw watch", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "dedicated"}},
+            {"label": "Swarm: Index & List Skills", "type": "shell", "command": "sw skills", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "shared"}},
+            {"label": "Swarm: Open OpenCode Web UI (Pair Link)", "type": "shell", "command": "sw pair", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "dedicated"}},
+            {"label": "Swarm: Validate tasks.yaml DAG", "type": "shell", "command": "sw validate", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "shared"}},
+            {"label": "Swarm: Merge Approved -> swarm/integration", "type": "shell", "command": "sw merge", "problemMatcher": [], "presentation": {"reveal": "always", "panel": "shared"}},
         ],
     }
     atomic_write_text(vs_path, json.dumps(tasks_cfg, indent=2) + "\n")
@@ -872,8 +1112,9 @@ def cmd_init(args: argparse.Namespace) -> int:
                     },
                     "models": {
                         "architect": {"name": "Architect (Kimi K3.1 Pro)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "coder": {"name": "Coder A (Inkling 2 Small)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "coder-alt": {"name": "Coder B (MiniMax M3.1 Flash)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
+                        "coder": {"name": "Coder A (Inkling 2 Small, Acct A)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
+                        "coder-b": {"name": "Coder B (Inkling 2 Small, Acct B)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
+                        "coder-alt": {"name": "Coder Alt (MiniMax M3.1 Flash)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
                         "reviewer": {"name": "Reviewer (Step 5 Preview)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
                         "fast": {"name": "Fast (Nemotron 3.5 Super VL)", "tool_call": True, "limit": {"context": 262144, "output": 16384}},
                     },
@@ -893,12 +1134,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             "contract_version": 1,
             "spec_status": "NORMAL",
             "baseline_cmds": [],
+            "final_verify_cmds": [],
             "tasks": [
                 {
                     "id": "TASK-001",
                     "title": "Example task (replace via architect or manual edit)",
                     "status": "READY",
+                    "risk": "medium",
                     "depends_on": [],
+                    "skills": [],
                     "write_scope": ["src/example.py", "tests/test_example.py"],
                     "acceptance_criteria": ["Implement example feature and unit test"],
                     "verify_cmds": ["python3 -m unittest discover -s tests"],
@@ -908,20 +1152,55 @@ def cmd_init(args: argparse.Namespace) -> int:
         }
         atomic_write_yaml(repo / TASKS_FILE_NAME, starter)
 
-    print(f"Initialized swarm + .vscode/tasks.json in {repo} (proxy port {port}).")
+    catalog = scan_skills()
+    save_skills_catalog(repo, catalog)
+    emit_event(repo, "PROJECT_INITIALIZED", skills_indexed=catalog["count"])
+    print(f"Initialized swarm v1.5 + .vscode/tasks.json in {repo} (proxy :{port}, {catalog['count']} skills indexed).")
+    return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    try:
+        repo: Path | None = git_root()
+    except Exception:
+        repo = None
+    catalog = scan_skills()
+    out = save_skills_catalog(repo, catalog)
+    if args.json:
+        print(json.dumps(catalog, indent=2))
+        return 0
+    print(f"Indexed {catalog['count']} skill(s) from: {', '.join(catalog['roots']) or '(none found)'}")
+    print(f"Catalog saved to: {out}")
+    if catalog["duplicates"]:
+        print(f"Duplicates ignored ({len(catalog['duplicates'])}): {[d['name'] for d in catalog['duplicates'][:10]]}")
+    print("-" * 86)
+    shown = 0
+    for name, info in catalog["skills"].items():
+        if args.query and args.query.lower() not in (name + " " + info["description"]).lower():
+            continue
+        res_cnt = len(info.get("resources") or [])
+        print(f"{name:30s} | {info['version_hash']} | res={res_cnt:<2d} | {info['description'][:72]}")
+        shown += 1
+        if not args.all and shown >= 40:
+            rem = catalog["count"] - shown
+            if rem > 0:
+                print(f"... ({rem} more skills; pass --all or --query <term> to filter)")
+            break
     return 0
 
 
 def cmd_validate(_args: argparse.Namespace) -> int:
     repo = git_root()
     doc = load_tasks_doc(repo)
-    errs = validate_tasks_doc(doc)
+    catalog = scan_skills()
+    save_skills_catalog(repo, catalog)
+    errs = validate_tasks_doc(doc, catalog)
     if errs:
         print("VALIDATION FAILED:")
         for e in errs:
             print(f"  - {e}")
         return 1
-    print(f"VALIDATION OK: {len(doc['tasks'])} tasks, DAG acyclic, parallel write_scopes disjoint.")
+    print(f"VALIDATION OK: {len(doc['tasks'])} tasks, DAG acyclic, scopes disjoint, skills valid ({catalog['count']} indexed).")
     return 0
 
 
@@ -932,34 +1211,90 @@ def cmd_status(_args: argparse.Namespace) -> int:
         return 0
     doc = load_tasks_doc(repo)
     errs = validate_tasks_doc(doc)
-    print(f"Repo: {repo.name} | Branch: {git_current_branch(repo)} | Contract v{doc.get('contract_version', 1)} ({doc.get('spec_status', 'NORMAL')})")
+    ctrl = read_control(repo)
+    pause_tag = " [PAUSED]" if ctrl.get("paused") else ""
+    print(f"Repo: {repo.name} | Branch: {git_current_branch(repo)} | Contract v{doc.get('contract_version', 1)} ({doc.get('spec_status', 'NORMAL')}){pause_tag}")
     if errs:
-        print(f"WARNING: {len(errs)} DAG validation issue(s) — run 'sw validate'")
-    print("-" * 78)
-    print(f"{'ID':10s} {'STATUS':17s} {'ATT':4s} {'MODEL':11s} {'DEPENDS':14s} TITLE")
-    print("-" * 78)
+        print(f"WARNING: {len(errs)} DAG issue(s) — run 'sw validate'")
+    print("-" * 92)
+    print(f"{'ID':10s} {'STATUS':18s} {'RISK':6s} {'ATT':3s} {'MODEL':10s} {'SKILLS':16s} TITLE")
+    print("-" * 92)
     for t in doc["tasks"]:
-        deps = ",".join(t.get("depends_on") or []) or "-"
+        sks = ",".join(t.get("skills") or [])[:15] or "-"
         print(
-            f"{t['id']:10s} {t.get('status','READY'):17s} {str(t.get('attempts',0)):4s} "
-            f"{str(t.get('assigned_model','-')):11s} {deps:14s} {t['title'][:36]}"
+            f"{t['id']:10s} {t.get('status','READY'):18s} {str(t.get('risk','med'))[:6]:6s} "
+            f"{str(t.get('attempts',0)):3s} {str(t.get('assigned_model','-'))[:10]:10s} {sks:16s} {t['title'][:28]}"
         )
-    metrics_path = repo / SWARM_DIR_NAME / "metrics.jsonl"
-    if metrics_path.exists():
-        lines = [l for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-        print(f"\nMetrics recorded: {len(lines)} attempt(s) in .swarm/metrics.jsonl")
+    mp = repo / SWARM_DIR_NAME / "metrics.jsonl"
+    if mp.exists():
+        lines = [l for l in mp.read_text(encoding="utf-8").splitlines() if l.strip()]
+        print(f"\nMetrics: {len(lines)} attempt(s) in .swarm/metrics.jsonl")
+    return 0
+
+
+def cmd_pause(_args: argparse.Namespace) -> int:
+    repo = git_root()
+    set_paused(repo, True)
+    print("Swarm scheduling PAUSED (active workers finish current step; next wave waits).")
+    return 0
+
+
+def cmd_resume(_args: argparse.Namespace) -> int:
+    repo = git_root()
+    set_paused(repo, False)
+    print("Swarm scheduling RESUMED.")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    repo = git_root()
+    doc = load_tasks_doc(repo)
+    matches = [t for t in doc["tasks"] if t["id"] == args.task_id]
+    if not matches:
+        print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
+        return 1
+    t = matches[0]
+    if t.get("status") not in ("AWAITING_APPROVAL", "NEEDS_REVIEW", "CHANGES_REQUIRED", "NEEDS_HUMAN"):
+        print(f"Task {t['id']} is already '{t.get('status')}'.")
+        return 0
+    if not t.get("commit_hash"):
+        print(f"ERROR: Task {t['id']} has no verified commit to approve.", file=sys.stderr)
+        return 1
+    t["status"] = "APPROVED"
+    t["human_approved_at"] = utc_now()
+    save_tasks_doc(repo, doc)
+    emit_event(repo, "TASK_APPROVED_BY_HUMAN", task_id=t["id"], commit=t["commit_hash"][:8])
+    print(f"Approved {t['id']} ({t['commit_hash'][:8]}). Run 'sw merge' when ready.")
+    return 0
+
+
+def cmd_retry(args: argparse.Namespace) -> int:
+    repo = git_root()
+    doc = load_tasks_doc(repo)
+    matches = [t for t in doc["tasks"] if t["id"] == args.task_id]
+    if not matches:
+        print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
+        return 1
+    t = matches[0]
+    t["status"] = "CHANGES_REQUIRED" if int(t.get("attempts") or 0) > 0 else "READY"
+    t["last_fail_sig"] = ""
+    if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
+        t["max_attempts"] = int(t.get("attempts") or 0) + 1
+    save_tasks_doc(repo, doc)
+    emit_event(repo, "TASK_RETRY_QUEUED", task_id=t["id"], max_attempts=t["max_attempts"])
+    print(f"Re-queued {t['id']} (status={t['status']}, max_attempts={t['max_attempts']}).")
     return 0
 
 
 def cmd_watch(_args: argparse.Namespace) -> int:
-    """Live terminal monitor for VS Code integrated terminal (updates every 1s)."""
     repo = git_root()
     port = int(os.environ.get("SWARM_PROXY_PORT", "4000"))
     try:
         while True:
             sys.stdout.write("\033[2J\033[H")
             healthy = check_proxy_health(port)
-            print(f"=== SWARM LIVE WATCH | {repo.name} ({git_current_branch(repo)}) | Proxy :{port} {'ONLINE' if healthy else 'OFFLINE'} | Ctrl+C to exit ===")
+            paused = read_control(repo).get("paused", False)
+            print(f"=== SWARM LIVE WATCH | {repo.name} ({git_current_branch(repo)}) | Proxy :{port} {'ONLINE' if healthy else 'OFFLINE'}{' | PAUSED' if paused else ''} | Ctrl+C ===")
             if (repo / TASKS_FILE_NAME).exists():
                 doc = load_tasks_doc(repo)
                 for t in doc["tasks"]:
@@ -967,19 +1302,17 @@ def cmd_watch(_args: argparse.Namespace) -> int:
                     st = t.get("status", "READY")
                     att = t.get("attempts", 0)
                     mdl = t.get("assigned_model", "-")
-                    print(f"\n[{tid}] {st:16s} | model={mdl:10s} | attempt={att} | {t['title']}")
-                    log_path = repo / SWARM_DIR_NAME / f"{tid}_attempt{att}.jsonl"
-                    if att and log_path.exists():
-                        parsed = parse_opencode_jsonl(log_path)
+                    print(f"\n[{tid}] {st:18s} | model={mdl:10s} | att={att} | skills={t.get('skills',[])} | {t['title']}")
+                    lp = repo / SWARM_DIR_NAME / f"{tid}_attempt{att}.jsonl"
+                    if att and lp.exists():
+                        parsed = parse_opencode_jsonl(lp)
                         print(f"    tokens: in={parsed['input_tokens']} out={parsed['output_tokens']} tools={parsed['tool_calls']} errs={parsed['tool_errors']}")
-                        for ev in parsed["events"][-5:]:
+                        for ev in parsed["events"][-4:]:
                             print(f"    > {ev}")
-            else:
-                print("\nNo tasks.yaml found. Run 'sw init' first.")
             sys.stdout.flush()
             time.sleep(1.5)
     except KeyboardInterrupt:
-        print("\nStopped live watch (workers continue unaffected).")
+        print("\nStopped live watch.")
         return 0
 
 
@@ -992,8 +1325,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     lock = acquire_repo_lock(repo)
     try:
+        catalog = scan_skills()
+        save_skills_catalog(repo, catalog)
         doc = load_tasks_doc(repo)
-        errs = validate_tasks_doc(doc)
+        errs = validate_tasks_doc(doc, catalog)
         if errs:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
@@ -1007,16 +1342,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                 recovered += 1
         if recovered:
             save_tasks_doc(repo, doc)
-            print(f"Recovered {recovered} interrupted task(s) from prior run.")
+            emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
+            print(f"Recovered {recovered} interrupted task(s).")
 
         base_commit = git_head(repo)
         baseline = capture_baseline(repo, doc)
-        print(f"Baseline captured at {base_commit[:8]} (all_passed={baseline['all_passed']}).", flush=True)
+        emit_event(repo, "RUN_STARTED", commit=base_commit[:8], max_workers=args.max_workers, skills_indexed=catalog["count"])
+        print(f"Baseline at {base_commit[:8]} (all_passed={baseline['all_passed']}) | {catalog['count']} skills indexed.", flush=True)
 
         max_workers = max(1, min(2, int(args.max_workers)))
         worker_models = ["coder", "coder-b"]
 
         while True:
+            # Respect Pause control between waves
+            announced_pause = False
+            while read_control(repo).get("paused"):
+                if not announced_pause:
+                    print("Run is PAUSED. Run 'sw resume' or click Resume in dashboard...", flush=True)
+                    announced_pause = True
+                time.sleep(2)
+
+            doc = load_tasks_doc(repo)
             by_id = {t["id"]: t for t in doc["tasks"]}
             runnable = []
             for t in doc["tasks"]:
@@ -1039,16 +1385,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             if len(batch) == 1:
                 t = batch[0]
-                model = t.get("preferred_model") or worker_models[0]
-                execute_single_task(repo, doc, t, model, base_commit, port, token, "worker-A", skip_review=args.skip_review)
+                execute_single_task(repo, doc, t, worker_models[0], base_commit, port, token, "worker-A", catalog, skip_review=args.skip_review)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
                     futs = []
                     for idx, t in enumerate(batch):
-                        model = t.get("preferred_model") or worker_models[idx % len(worker_models)]
+                        lane_model = worker_models[idx % len(worker_models)]
                         label = f"worker-{'A' if idx == 0 else 'B'}"
                         futs.append(
-                            pool.submit(execute_single_task, repo, doc, t, model, base_commit, port, token, label, args.skip_review)
+                            pool.submit(execute_single_task, repo, doc, t, lane_model, base_commit, port, token, label, catalog, args.skip_review)
                         )
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()
@@ -1058,6 +1403,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         cmd_status(args)
         unfinished = [t["id"] for t in doc["tasks"] if t.get("status") not in ("APPROVED", "INTEGRATED")]
+        emit_event(repo, "RUN_FINISHED", unfinished=unfinished)
         return 0 if not unfinished else 2
     finally:
         lock.close()
@@ -1072,8 +1418,10 @@ def cmd_race(args: argparse.Namespace) -> int:
 
     lock = acquire_repo_lock(repo)
     try:
+        catalog = scan_skills()
+        save_skills_catalog(repo, catalog)
         doc = load_tasks_doc(repo)
-        errs = validate_tasks_doc(doc)
+        errs = validate_tasks_doc(doc, catalog)
         if errs:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
@@ -1086,6 +1434,8 @@ def cmd_race(args: argparse.Namespace) -> int:
         task = matches[0]
         base_commit = git_head(repo)
         capture_baseline(repo, doc)
+        skill_block, _, _ = load_task_skills(repo, task, catalog)
+        emit_event(repo, "RACE_STARTED", task_id=task["id"])
 
         def run_candidate(slot: str, model_alias: str) -> dict[str, Any]:
             branch = f"race/{task['id'].lower()}-{slot.lower()}"
@@ -1095,8 +1445,9 @@ def cmd_race(args: argparse.Namespace) -> int:
             prompt = (
                 f"Execute task {task['id']}: {task['title']}.\n"
                 f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
-                f"Acceptance criteria:\n" + "\n".join(f"- {c}" for c in task["acceptance_criteria"]) + "\n\n"
-                f"STRICT: Only modify files matching {json.dumps(task['write_scope'])}. "
+                f"Acceptance criteria:\n" + "\n".join(f"- {c}" for c in task["acceptance_criteria"])
+                + skill_block
+                + f"\n\nSTRICT: Only modify files matching {json.dumps(task['write_scope'])}. "
                 f"Do NOT run git push. Verify with: {json.dumps(task['verify_cmds'])}."
             )
             jsonl_log = repo / SWARM_DIR_NAME / f"race_{task['id']}_{slot}.jsonl"
@@ -1112,7 +1463,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             changed = collect_modified_files(wt, base_commit)
             scope_ok, unauth = check_write_scope(changed, task["write_scope"])
             tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"]) if (scope_ok and changed) else (False, "Skipped", "")
-            commit = commit_worktree_changes(wt, f"race {slot}: {task['id']}") if (scope_ok and tests_ok) else None
+            commit = commit_worktree_changes(wt, f"race {slot}: {task['id']} ({model_alias})") if (scope_ok and tests_ok) else None
             diff_txt = run_cmd(["git", "diff", f"{base_commit}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
             return {
                 "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),
@@ -1121,7 +1472,7 @@ def cmd_race(args: argparse.Namespace) -> int:
                 "commit": commit, "diff": diff_txt,
             }
 
-        print(f"Launching Blind Best-of-2 race for {task['id']}...", flush=True)
+        print(f"Launching Blind Best-of-2 race for {task['id']} (coder vs coder-alt)...", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             fa = pool.submit(run_candidate, "A", "coder")
             fb = pool.submit(run_candidate, "B", "coder-alt")
@@ -1138,7 +1489,9 @@ def cmd_race(args: argparse.Namespace) -> int:
             winner = passing[0]
             r_status, r_payload, _ = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
             task["branch"] = winner["branch"]
+            task["base_commit"] = base_commit
             task["commit_hash"] = winner["commit"]
+            task["assigned_model"] = winner["model"]
             task["status"] = "APPROVED" if r_status == "APPROVE" else r_status
             task["review"] = r_payload
             save_tasks_doc(repo, doc)
@@ -1164,11 +1517,13 @@ def cmd_race(args: argparse.Namespace) -> int:
         loser = res_b if judged["winner"] == "A" else res_a
         remove_worktree(repo, Path(loser["wt"]))
         task["branch"] = winner["branch"]
+        task["base_commit"] = base_commit
         task["commit_hash"] = winner["commit"]
         task["assigned_model"] = winner["model"]
-        task["status"] = "APPROVED"
+        task["status"] = "AWAITING_APPROVAL" if str(task.get("risk", "medium")).lower() == "high" else "APPROVED"
         task["review"] = judged
         save_tasks_doc(repo, doc)
+        emit_event(repo, "RACE_COMPLETED", task_id=task["id"], winner=winner["slot"], model=winner["model"])
         print(f"Blind judge picked Candidate {winner['slot']} ({winner['model']}): {judged.get('rationale','')[:160]}")
         return 0
     finally:
@@ -1183,6 +1538,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
         if doc.get("spec_status") == "DEGRADED" and not args.allow_degraded:
             print("BLOCKED: spec_status is DEGRADED. Re-run with --allow-degraded after manual spec review.")
             return 1
+        awaiting = [t["id"] for t in doc["tasks"] if t.get("status") == "AWAITING_APPROVAL"]
+        if awaiting:
+            print(f"NOTE: High-risk task(s) awaiting human approval (not merged): {awaiting}. Use 'sw approve <ID>' first.")
         approved = [t for t in doc["tasks"] if t.get("status") == "APPROVED" and t.get("branch")]
         if not approved:
             print("No APPROVED tasks ready to merge.")
@@ -1203,6 +1561,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
             if res.returncode != 0:
                 run_cmd(["git", "merge", "--abort"], cwd=integ_wt, timeout=15)
                 print(f"MERGE CONFLICT on {t['id']} ({br}): {res.stderr.strip()}")
+                emit_event(repo, "MERGE_CONFLICT", task_id=t["id"], branch=br)
                 remove_worktree(repo, integ_wt)
                 return 1
             merged_ids.append(t["id"])
@@ -1215,10 +1574,14 @@ def cmd_merge(args: argparse.Namespace) -> int:
             for c in t.get("verify_cmds") or []:
                 if c not in all_cmds:
                     all_cmds.append(c)
+        for c in (doc.get("final_verify_cmds") or []):
+            if c not in all_cmds:
+                all_cmds.append(c)
 
         ok, ci_log, _ = run_verify_cmds(integ_wt, all_cmds, timeout=240)
         if not ok:
-            print("INTEGRATION VERIFICATION FAILED:\n" + ci_log[-2000:])
+            print("INTEGRATION / FINAL ACCEPTANCE FAILED:\n" + ci_log[-2000:])
+            emit_event(repo, "FINAL_ACCEPTANCE_FAILED", tasks=merged_ids)
             remove_worktree(repo, integ_wt)
             return 1
 
@@ -1229,89 +1592,173 @@ def cmd_merge(args: argparse.Namespace) -> int:
             t["integrated_commit"] = integ_head
             remove_worktree(repo, worktree_path_for(repo, t["id"].lower()))
         save_tasks_doc(repo, doc)
-        print(f"INTEGRATED {merged_ids} into '{integ_branch}' at {integ_head[:8]}. Main untouched.")
+        emit_event(repo, "MERGE_COMPLETED", tasks=merged_ids, branch=integ_branch, commit=integ_head[:8])
+
+        remaining = [t["id"] for t in doc["tasks"] if t.get("status") != "INTEGRATED"]
+        if not remaining:
+            emit_event(repo, "PROJECT_COMPLETED", branch=integ_branch, commit=integ_head[:8])
+        print(f"INTEGRATED {merged_ids} into '{integ_branch}' at {integ_head[:8]} (all {len(all_cmds)} verification check(s) passed). Main untouched.")
         return 0
     finally:
         lock.close()
 
+
+# ==================== PROJECT CONTROL CENTER (:4099) ====================
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NIM Swarm Control Panel</title>
+<title>NIM Swarm Control Center v1.5</title>
 <style>
-  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --red:#f85149; }
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --red:#f85149; --purple:#bc8cff; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:18px; }
-  h1 { margin:0 0 6px; font-size:20px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  h1 { margin:0 0 6px; font-size:20px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .pill { font-size:12px; padding:3px 9px; border-radius:999px; border:1px solid var(--border); background:#21262d; }
   .ok { color:var(--green); border-color:#2ea04366; }
   .warn { color:var(--amber); border-color:#d2992266; }
   .bad { color:var(--red); border-color:#f8514966; }
-  .bar { display:flex; gap:8px; flex-wrap:wrap; margin:14px 0 18px; }
-  button { background:#21262d; color:var(--text); border:1px solid var(--border); padding:8px 13px; border-radius:7px; cursor:pointer; font-size:13px; font-weight:600; }
+  .bar, .tabs { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+  .tabs { border-bottom:1px solid var(--border); padding-bottom:10px; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--border); padding:7px 12px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; }
   button:hover { border-color:var(--blue); }
   button.primary { background:#238636; border-color:#2ea043; }
   button.danger { background:#6e2124; border-color:var(--red); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; margin-bottom:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
-  .card h2 { margin:0 0 10px; font-size:14px; color:var(--blue); text-transform:uppercase; letter-spacing:.04em; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
+  button.tab.active { background:#1f6feb33; border-color:var(--blue); color:var(--blue); }
+  .progress { width:100%; height:8px; background:#21262d; border-radius:999px; overflow:hidden; margin:8px 0 14px; }
+  .progress > div { height:100%; background:var(--green); transition:width .3s; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:14px; }
+  .card h2 { margin:0 0 10px; font-size:13px; color:var(--blue); text-transform:uppercase; letter-spacing:.04em; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
   th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { color:var(--muted); font-weight:600; }
-  pre { background:#0b0f14; border:1px solid var(--border); border-radius:6px; padding:10px; font-size:12px; overflow:auto; max-height:240px; margin:6px 0 0; white-space:pre-wrap; word-break:break-word; }
+  pre { background:#0b0f14; border:1px solid var(--border); border-radius:6px; padding:10px; font-size:12px; overflow:auto; max-height:360px; margin:6px 0 0; white-space:pre-wrap; word-break:break-word; }
   .muted { color:var(--muted); font-size:12px; }
+  .panel { display:none; }
+  .panel.active { display:block; }
   .st-RUNNING { color:var(--blue); font-weight:700; }
   .st-APPROVED, .st-INTEGRATED { color:var(--green); font-weight:700; }
-  .st-CHANGES_REQUIRED, .st-NEEDS_REVIEW { color:var(--amber); font-weight:700; }
+  .st-CHANGES_REQUIRED, .st-NEEDS_REVIEW, .st-AWAITING_APPROVAL { color:var(--amber); font-weight:700; }
   .st-NEEDS_HUMAN, .st-FAILED { color:var(--red); font-weight:700; }
+  .risk-high { color:var(--red); font-weight:700; }
+  .risk-medium { color:var(--amber); }
+  .risk-low { color:var(--green); }
 </style>
 </head>
 <body>
   <h1>
-    NIM Swarm Control Panel
+    NIM Swarm Control Center <span class="pill">v1.5</span>
     <span id="repoBadge" class="pill">loading...</span>
-    <span id="proxyBadge" class="pill">proxy: ...</span>
+    <span id="proxyBadge" class="pill">proxy</span>
+    <span id="progBadge" class="pill">0/0 tasks</span>
     <span id="jobBadge" class="pill">idle</span>
   </h1>
-  <div class="muted" id="subline">Live view refreshes every 1.5s. OpenCode shared sessions also appear in OpenCode Web UI (click "OpenCode Pair Link").</div>
+  <div class="progress"><div id="progBar" style="width:0%"></div></div>
 
   <div class="bar">
-    <button class="primary" onclick="act('run')">Run Parallel Workers (2x)</button>
+    <button class="primary" onclick="act('run')">Run Parallel (2x)</button>
+    <button id="pauseBtn" onclick="act('pause')">Pause</button>
+    <button onclick="act('resume')">Resume</button>
     <button onclick="act('validate')">Validate DAG</button>
-    <button onclick="act('merge')">Merge Approved</button>
-    <button onclick="act('pair')">OpenCode Pair Link (Web/Phone)</button>
-    <button onclick="act('init')">Init / Refresh VS Code Tasks</button>
+    <button onclick="act('merge')">Merge + Final Verify</button>
+    <button onclick="act('skills')">Re-Index Skills</button>
+    <button onclick="act('pair')">OpenCode Pair Link</button>
     <button class="danger" onclick="act('stop_job')">Stop Active Run</button>
   </div>
 
-  <div id="actionOutWrap" class="card" style="display:none;margin-bottom:14px;">
-    <h2>Command Output / Pair Link</h2>
+  <div id="actionOutWrap" class="card" style="display:none;">
+    <h2>Command Output / Active Run Stream</h2>
     <pre id="actionOut"></pre>
   </div>
 
-  <div class="card" style="margin-bottom:14px;">
-    <h2>Task DAG</h2>
-    <table>
-      <thead><tr><th>ID</th><th>Status</th><th>Model</th><th>Att</th><th>Depends</th><th>Title</th><th>Action</th></tr></thead>
-      <tbody id="taskRows"></tbody>
-    </table>
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('tasks', this)">Overview &amp; Tasks</button>
+    <button class="tab" onclick="showTab('workers', this)">Live Workers</button>
+    <button class="tab" onclick="showTab('git', this)">Git Diff Viewer</button>
+    <button class="tab" onclick="showTab('events', this)">Event Log</button>
+    <button class="tab" onclick="showTab('skills', this)">Skills &amp; Effectiveness</button>
+    <button class="tab" onclick="showTab('metrics', this)">Metrics</button>
   </div>
 
-  <div class="grid" id="workerCards"></div>
+  <div id="tab-tasks" class="panel active">
+    <div class="card">
+      <h2>Task DAG &amp; Controls</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Status</th><th>Risk</th><th>Model</th><th>Skills</th><th>Att</th><th>Title</th><th>Actions</th></tr></thead>
+        <tbody id="taskRows"></tbody>
+      </table>
+    </div>
+  </div>
 
-  <div class="card">
-    <h2>Recent Metrics (.swarm/metrics.jsonl)</h2>
-    <table>
-      <thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Sec</th><th>Tokens</th><th>Scope</th><th>Tests</th><th>Review</th><th>Status</th></tr></thead>
-      <tbody id="metricRows"></tbody>
-    </table>
+  <div id="tab-workers" class="panel">
+    <div class="grid" id="workerCards"></div>
+  </div>
+
+  <div id="tab-git" class="panel">
+    <div class="card">
+      <h2>Task Diff &amp; Commit Traceability <span id="diffLabel" class="muted"></span></h2>
+      <div class="bar" id="diffBtns"></div>
+      <pre id="diffView">Click a task button above (or "Diff" in Tasks) to inspect its exact branch diff.</pre>
+    </div>
+  </div>
+
+  <div id="tab-events" class="panel">
+    <div class="card">
+      <h2>Structured Lifecycle Events (.swarm/events.jsonl)</h2>
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Event</th><th>Details</th></tr></thead>
+        <tbody id="eventRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-skills" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Skill Effectiveness (from metrics.jsonl)</h2>
+        <table>
+          <thead><tr><th>Skill</th><th>Uses</th><th>Tests Pass</th><th>Approved</th></tr></thead>
+          <tbody id="skillEffRows"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Model Performance (from metrics.jsonl)</h2>
+        <table>
+          <thead><tr><th>Model</th><th>Runs</th><th>Pass Rate</th><th>Avg Sec</th></tr></thead>
+          <tbody id="modelEffRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Indexed Skill Registry (<span id="skillCount">0</span> skills)</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Hash</th><th>Resources</th><th>Description</th></tr></thead>
+        <tbody id="skillListRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-metrics" class="panel">
+    <div class="card">
+      <h2>Attempt Telemetry (.swarm/metrics.jsonl)</h2>
+      <table>
+        <thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Skills</th><th>Sec</th><th>Tokens</th><th>Scope</th><th>Tests</th><th>Review</th><th>Status</th></tr></thead>
+        <tbody id="metricRows"></tbody>
+      </table>
+    </div>
   </div>
 
 <script>
 function esc(s){return String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function showTab(name, btn){
+  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+  document.getElementById('tab-'+name).classList.add('active');
+  if(btn) btn.classList.add('active');
+}
 async function act(name, taskId){
   const box=document.getElementById('actionOutWrap');
   const pre=document.getElementById('actionOut');
@@ -1324,6 +1771,16 @@ async function act(name, taskId){
   }catch(e){pre.textContent='Error: '+e;}
   refresh();
 }
+async function loadDiff(taskId){
+  showTab('git', document.querySelectorAll('.tab')[2]);
+  document.getElementById('diffLabel').textContent='('+taskId+')';
+  document.getElementById('diffView').textContent='Loading git diff for '+taskId+'...';
+  try{
+    const r=await fetch('/api/diff?task_id='+encodeURIComponent(taskId));
+    const d=await r.json();
+    document.getElementById('diffView').textContent=d.diff||d.error||'No diff available.';
+  }catch(e){document.getElementById('diffView').textContent='Error: '+e;}
+}
 async function refresh(){
   try{
     const r=await fetch('/api/state');
@@ -1332,48 +1789,76 @@ async function refresh(){
     const pb=document.getElementById('proxyBadge');
     pb.textContent='LiteLLM :'+d.proxy_port+' '+(d.proxy_healthy?'ONLINE':'OFFLINE');
     pb.className='pill '+(d.proxy_healthy?'ok':'bad');
+
+    const tasks=d.tasks||[];
+    const done=tasks.filter(t=>t.status==='APPROVED'||t.status==='INTEGRATED').length;
+    const pct=tasks.length?Math.round((done/tasks.length)*100):0;
+    document.getElementById('progBadge').textContent=done+'/'+tasks.length+' done ('+pct+'%)';
+    document.getElementById('progBar').style.width=pct+'%';
+
     const jb=document.getElementById('jobBadge');
-    jb.textContent=d.running_job?('ACTIVE: '+d.running_job):'IDLE';
-    jb.className='pill '+(d.running_job?'warn':'ok');
+    jb.textContent=d.paused?'PAUSED':(d.running_job?('ACTIVE: '+d.running_job):'IDLE');
+    jb.className='pill '+(d.paused?'bad':(d.running_job?'warn':'ok'));
 
     if(d.job_output){
       document.getElementById('actionOutWrap').style.display='block';
       document.getElementById('actionOut').textContent=d.job_output;
     }
 
-    const tbody=document.getElementById('taskRows');
-    tbody.innerHTML=(d.tasks||[]).map(t=>`
+    document.getElementById('taskRows').innerHTML=tasks.map(t=>`
       <tr>
         <td><b>${esc(t.id)}</b></td>
         <td class="st-${esc(t.status)}">${esc(t.status)}</td>
+        <td class="risk-${esc(t.risk||'medium')}">${esc(t.risk||'medium')}</td>
         <td>${esc(t.assigned_model||'-')}</td>
+        <td class="muted">${esc((t.skills||[]).join(', ')||'-')}</td>
         <td>${esc(t.attempts||0)}</td>
-        <td>${esc((t.depends_on||[]).join(', ')||'-')}</td>
         <td>${esc(t.title)}</td>
-        <td><button onclick="act('race','${esc(t.id)}')">Race 2x</button></td>
-      </tr>`).join('') || '<tr><td colspan="7" class="muted">No tasks.yaml yet — click Init or run sw init.</td></tr>';
+        <td style="white-space:nowrap;">
+          <button onclick="loadDiff('${esc(t.id)}')">Diff</button>
+          <button onclick="act('retry','${esc(t.id)}')">Retry</button>
+          <button onclick="act('race','${esc(t.id)}')">Race</button>
+          ${(t.status==='AWAITING_APPROVAL'||t.status==='NEEDS_REVIEW')?`<button class="primary" onclick="act('approve','${esc(t.id)}')">Approve</button>`:''}
+        </td>
+      </tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks.yaml yet.</td></tr>';
 
-    const wc=document.getElementById('workerCards');
-    wc.innerHTML=(d.workers||[]).map(w=>`
+    document.getElementById('diffBtns').innerHTML=tasks.map(t=>`<button onclick="loadDiff('${esc(t.id)}')">${esc(t.id)} (${esc(t.branch||'-')})</button>`).join('');
+
+    document.getElementById('workerCards').innerHTML=(d.workers||[]).map(w=>`
       <div class="card">
         <h2>${esc(w.task_id)} &middot; ${esc(w.model)} &middot; <span class="st-${esc(w.status)}">${esc(w.status)}</span></h2>
-        <div class="muted">Attempt #${esc(w.attempt)} | Tools: ${esc(w.tool_calls)} (err ${esc(w.tool_errors)}) | Tokens: in ${esc(w.input_tokens)} / out ${esc(w.output_tokens)}</div>
-        <pre>${esc((w.events||[]).join('\n') || 'Waiting for model stream...')}</pre>
-      </div>`).join('');
+        <div class="muted">Att #${esc(w.attempt)} | Tools: ${esc(w.tool_calls)} (err ${esc(w.tool_errors)}) | Tokens: ${esc(w.input_tokens)}/${esc(w.output_tokens)}</div>
+        <pre>${esc((w.events||[]).join('\n') || 'Waiting for stream...')}</pre>
+      </div>`).join('') || '<div class="card muted">No worker runs yet.</div>';
 
-    const mb=document.getElementById('metricRows');
-    mb.innerHTML=(d.metrics||[]).slice().reverse().slice(0,12).map(m=>`
+    document.getElementById('eventRows').innerHTML=(d.events||[]).slice().reverse().slice(0,40).map(e=>{
+      const rest=Object.fromEntries(Object.entries(e).filter(([k])=>k!=='timestamp'&&k!=='event'));
+      return `<tr><td class="muted">${esc((e.timestamp||'').slice(11,19))}</td><td><b>${esc(e.event)}</b></td><td class="muted">${esc(JSON.stringify(rest))}</td></tr>`;
+    }).join('') || '<tr><td colspan="3" class="muted">No lifecycle events yet.</td></tr>';
+
+    document.getElementById('skillCount').textContent=d.skills_count||0;
+    document.getElementById('skillEffRows').innerHTML=(d.skill_stats||[]).map(s=>`
+      <tr><td><b>${esc(s.skill)}</b></td><td>${esc(s.uses)}</td><td>${esc(s.test_pass_rate)}%</td><td>${esc(s.approve_rate)}%</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No skill runs logged yet.</td></tr>';
+
+    document.getElementById('modelEffRows').innerHTML=(d.model_stats||[]).map(m=>`
+      <tr><td><b>${esc(m.model)}</b></td><td>${esc(m.runs)}</td><td>${esc(m.pass_rate)}%</td><td>${esc(m.avg_sec)}s</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No model runs logged yet.</td></tr>';
+
+    document.getElementById('skillListRows').innerHTML=(d.skills_list||[]).slice(0,80).map(s=>`
+      <tr><td><b>${esc(s.name)}</b></td><td class="muted">${esc(s.version_hash)}</td><td>${esc((s.resources||[]).length)}</td><td class="muted">${esc(s.description)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No skills indexed.</td></tr>';
+
+    document.getElementById('metricRows').innerHTML=(d.metrics||[]).slice().reverse().slice(0,20).map(m=>`
       <tr>
         <td class="muted">${esc((m.timestamp||'').slice(11,19))}</td>
         <td><b>${esc(m.task_id)}</b></td>
-        <td>${esc(m.logical_model)}</td>
+        <td>${esc(m.logical_model)}${m.escalated?'*':''}</td>
+        <td class="muted">${esc((m.skills_used||[]).join(', ')||'-')}</td>
         <td>${esc(m.total_seconds)}s</td>
         <td>${esc(m.input_tokens)}/${esc(m.output_tokens)}</td>
         <td>${m.write_scope_ok?'OK':'FAIL'}</td>
         <td>${m.tests_passed?'PASS':'FAIL'}</td>
         <td>${esc(m.review_status)}</td>
         <td class="st-${esc(m.final_status)}">${esc(m.final_status)}</td>
-      </tr>`).join('') || '<tr><td colspan="9" class="muted">No completed attempts logged yet.</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="10" class="muted">No metrics logged yet.</td></tr>';
   }catch(e){}
 }
 refresh();
@@ -1382,6 +1867,44 @@ setInterval(refresh, 1500);
 </body>
 </html>
 """
+
+
+def compute_effectiveness(metrics: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    sk: dict[str, dict[str, int]] = {}
+    md: dict[str, dict[str, float]] = {}
+    for m in metrics:
+        ok_test = 1 if m.get("tests_passed") else 0
+        ok_app = 1 if m.get("final_status") in ("APPROVED", "INTEGRATED", "AWAITING_APPROVAL") else 0
+        for s in m.get("skills_used") or []:
+            row = sk.setdefault(s, {"uses": 0, "tests": 0, "app": 0})
+            row["uses"] += 1
+            row["tests"] += ok_test
+            row["app"] += ok_app
+        mname = str(m.get("logical_model") or "unknown")
+        mrow = md.setdefault(mname, {"runs": 0.0, "pass": 0.0, "sec": 0.0})
+        mrow["runs"] += 1.0
+        mrow["pass"] += float(ok_test)
+        mrow["sec"] += float(m.get("total_seconds") or 0.0)
+
+    sk_list = [
+        {
+            "skill": k,
+            "uses": v["uses"],
+            "test_pass_rate": round(100 * v["tests"] / v["uses"]),
+            "approve_rate": round(100 * v["app"] / v["uses"]),
+        }
+        for k, v in sorted(sk.items(), key=lambda x: -x[1]["uses"])
+    ]
+    md_list = [
+        {
+            "model": k,
+            "runs": int(v["runs"]),
+            "pass_rate": round(100 * v["pass"] / v["runs"]),
+            "avg_sec": round(v["sec"] / v["runs"], 1),
+        }
+        for k, v in sorted(md.items(), key=lambda x: -x[1]["runs"])
+    ]
+    return sk_list, md_list
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
@@ -1398,17 +1921,12 @@ def cmd_ui(args: argparse.Namespace) -> int:
         with job_lock:
             cur = job_state["proc"]
             if cur is not None and cur.poll() is None:
-                return f"Busy: '{job_state['name']}' is already running. Click 'Stop Active Run' first."
+                return f"Busy: '{job_state['name']}' is already running."
             job_state["name"] = name
             job_state["lines"] = [f"$ {' '.join(cmd_list)}\n"]
             proc = subprocess.Popen(
-                cmd_list,
-                cwd=str(repo),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=clean_env({"SWARM_PROXY_PORT": str(proxy_port)}),
+                cmd_list, cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, env=clean_env({"SWARM_PROXY_PORT": str(proxy_port)}),
             )
             job_state["proc"] = proc
 
@@ -1439,7 +1957,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path == "/" or self.path.startswith("/?"):
+            parsed_url = urllib.parse.urlparse(self.path)
+            if parsed_url.path == "/":
                 raw = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1448,9 +1967,32 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 self.wfile.write(raw)
                 return
 
-            if self.path == "/api/state":
-                tasks = []
-                workers = []
+            if parsed_url.path == "/api/diff":
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                tid = (qs.get("task_id") or [""])[0]
+                if not (repo / TASKS_FILE_NAME).exists():
+                    self.send_json(404, {"error": "No tasks.yaml"})
+                    return
+                doc = load_tasks_doc(repo)
+                matches = [t for t in doc["tasks"] if t["id"] == tid]
+                if not matches:
+                    self.send_json(404, {"error": f"Unknown task {tid}"})
+                    return
+                t = matches[0]
+                br = t.get("branch")
+                base = t.get("base_commit") or git_head(repo)
+                commit = t.get("commit_hash") or br
+                if not commit:
+                    self.send_json(200, {"diff": f"No branch or commit recorded for {tid} yet."})
+                    return
+                log_res = run_cmd(["git", "log", "--oneline", f"{base}..{commit}"], cwd=repo, timeout=15)
+                diff_res = run_cmd(["git", "diff", f"{base}..{commit}"], cwd=repo, timeout=20)
+                out = f"=== Commits ({base[:8]}..{commit[:12]}) ===\n{log_res.stdout}\n=== Diff ===\n{diff_res.stdout[:40000]}"
+                self.send_json(200, {"diff": out})
+                return
+
+            if parsed_url.path == "/api/state":
+                tasks, workers = [], []
                 if (repo / TASKS_FILE_NAME).exists():
                     try:
                         doc = load_tasks_doc(repo)
@@ -1461,14 +2003,10 @@ def cmd_ui(args: argparse.Namespace) -> int:
                                 lp = repo / SWARM_DIR_NAME / f"{t['id']}_attempt{att}.jsonl"
                                 parsed = parse_opencode_jsonl(lp)
                                 workers.append({
-                                    "task_id": t["id"],
-                                    "status": t.get("status", "READY"),
-                                    "model": t.get("assigned_model", "-"),
-                                    "attempt": att,
-                                    "tool_calls": parsed["tool_calls"],
-                                    "tool_errors": parsed["tool_errors"],
-                                    "input_tokens": parsed["input_tokens"],
-                                    "output_tokens": parsed["output_tokens"],
+                                    "task_id": t["id"], "status": t.get("status", "READY"),
+                                    "model": t.get("assigned_model", "-"), "attempt": att,
+                                    "tool_calls": parsed["tool_calls"], "tool_errors": parsed["tool_errors"],
+                                    "input_tokens": parsed["input_tokens"], "output_tokens": parsed["output_tokens"],
                                     "events": parsed["events"],
                                 })
                     except Exception:
@@ -1477,12 +2015,35 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 metrics = []
                 mp = repo / SWARM_DIR_NAME / "metrics.jsonl"
                 if mp.exists():
-                    for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]:
+                    for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
                         if ln.strip():
                             try:
                                 metrics.append(json.loads(ln))
                             except Exception:
                                 pass
+
+                events = []
+                ep = repo / SWARM_DIR_NAME / "events.jsonl"
+                if ep.exists():
+                    for ln in ep.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
+                        if ln.strip():
+                            try:
+                                events.append(json.loads(ln))
+                            except Exception:
+                                pass
+
+                cat_path = repo / SWARM_DIR_NAME / "skills_catalog.json"
+                skills_list = []
+                skills_count = 0
+                if cat_path.exists():
+                    try:
+                        cat = json.loads(cat_path.read_text(encoding="utf-8"))
+                        skills_count = cat.get("count", 0)
+                        skills_list = list((cat.get("skills") or {}).values())
+                    except Exception:
+                        pass
+
+                skill_stats, model_stats = compute_effectiveness(metrics)
 
                 with job_lock:
                     p = job_state["proc"]
@@ -1494,11 +2055,17 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     "branch": git_current_branch(repo),
                     "proxy_port": proxy_port,
                     "proxy_healthy": check_proxy_health(proxy_port),
+                    "paused": read_control(repo).get("paused", False),
                     "running_job": active_name,
                     "job_output": out_txt,
                     "tasks": tasks,
                     "workers": workers,
+                    "events": events,
                     "metrics": metrics,
+                    "skills_count": skills_count,
+                    "skills_list": skills_list,
+                    "skill_stats": skill_stats,
+                    "model_stats": model_stats,
                 })
                 return
 
@@ -1516,22 +2083,16 @@ def cmd_ui(args: argparse.Namespace) -> int:
             tid = body.get("task_id", "")
 
             if action == "run":
-                msg = start_bg_job("sw run --max-workers 2", [swarm_bin, "run", "--max-workers", "2"])
-                self.send_json(200, {"output": msg})
+                self.send_json(200, {"output": start_bg_job("sw run --max-workers 2", [swarm_bin, "run", "--max-workers", "2"])})
             elif action == "race" and tid:
-                msg = start_bg_job(f"sw race {tid}", [swarm_bin, "race", tid])
-                self.send_json(200, {"output": msg})
-            elif action == "validate":
-                res = run_cmd([swarm_bin, "validate"], cwd=repo, timeout=30)
-                self.send_json(200, {"output": (res.stdout + res.stderr).strip()})
+                self.send_json(200, {"output": start_bg_job(f"sw race {tid}", [swarm_bin, "race", tid])})
             elif action == "merge":
-                msg = start_bg_job("sw merge", [swarm_bin, "merge"])
-                self.send_json(200, {"output": msg})
-            elif action == "init":
-                res = run_cmd([swarm_bin, "init", "--force"], cwd=repo, timeout=30)
+                self.send_json(200, {"output": start_bg_job("sw merge", [swarm_bin, "merge"])})
+            elif action in ("validate", "skills", "pause", "resume", "pair"):
+                res = run_cmd([swarm_bin, action], cwd=repo, timeout=30)
                 self.send_json(200, {"output": (res.stdout + res.stderr).strip()})
-            elif action == "pair":
-                res = run_cmd([swarm_bin, "pair"], cwd=repo, timeout=30)
+            elif action in ("approve", "retry") and tid:
+                res = run_cmd([swarm_bin, action, tid], cwd=repo, timeout=30)
                 self.send_json(200, {"output": (res.stdout + res.stderr).strip()})
             elif action == "stop_job":
                 with job_lock:
@@ -1539,7 +2100,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     if p is not None and p.poll() is None:
                         p.terminate()
                         job_state["lines"].append("\n[Terminated by user]\n")
-                        msg = f"Stopped active job: {job_state['name']}"
+                        emit_event(repo, "RUN_STOPPED", job=job_state["name"])
+                        msg = f"Stopped: {job_state['name']}"
                     else:
                         msg = "No active job running."
                 self.send_json(200, {"output": msg})
@@ -1547,7 +2109,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 self.send_json(400, {"output": f"Unknown action: {action}"})
 
     url = f"{H_PROTO}{host}:{ui_port}"
-    print(f"Swarm Live Dashboard running at: {url}  (Ctrl+C to stop)", flush=True)
+    print(f"Swarm Project Control Center v1.5 running at: {url}  (Ctrl+C to stop)", flush=True)
     if not args.no_open and host in ("127.0.0.1", "localhost"):
         subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1555,21 +2117,34 @@ def cmd_ui(args: argparse.Namespace) -> int:
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\nDashboard closed.")
+        print("\nControl Center closed.")
         srv.server_close()
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="swarm", description="Lean Reliable v1 Multi-Agent Dispatcher")
+    parser = argparse.ArgumentParser(prog="swarm", description="NIM Swarm v1.5 Multi-Agent Dispatcher")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init")
     p_init.add_argument("--force", action="store_true")
 
+    p_skills = sub.add_parser("skills")
+    p_skills.add_argument("--query", "-q", default="")
+    p_skills.add_argument("--all", action="store_true")
+    p_skills.add_argument("--json", action="store_true")
+
     sub.add_parser("validate")
     sub.add_parser("status")
     sub.add_parser("watch")
+    sub.add_parser("pause")
+    sub.add_parser("resume")
+
+    p_app = sub.add_parser("approve")
+    p_app.add_argument("task_id")
+
+    p_ret = sub.add_parser("retry")
+    p_ret.add_argument("task_id")
 
     p_ui = sub.add_parser("ui")
     p_ui.add_argument("--host", default="127.0.0.1")
@@ -1591,9 +2166,14 @@ def main() -> int:
     args = parser.parse_args()
     dispatch = {
         "init": cmd_init,
+        "skills": cmd_skills,
         "validate": cmd_validate,
         "status": cmd_status,
         "watch": cmd_watch,
+        "pause": cmd_pause,
+        "resume": cmd_resume,
+        "approve": cmd_approve,
+        "retry": cmd_retry,
         "ui": cmd_ui,
         "run": cmd_run,
         "race": cmd_race,

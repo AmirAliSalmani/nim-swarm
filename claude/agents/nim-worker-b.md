@@ -1,7 +1,7 @@
 ---
 name: nim-worker-b
-description: Secondary parallel coding worker (MiniMax M3.1 Flash on Account B) running in an isolated git worktree so two workers run concurrently without sharing a 40 RPM quota.
-model: coder-alt
+description: Secondary parallel coding worker (Inkling 2 Small on Account B) running in an isolated git worktree so two workers run concurrently without sharing a 40 RPM quota.
+model: coder-b
 isolation: worktree
 tools: Read, Grep, Glob, Write, Edit, Bash
 ---

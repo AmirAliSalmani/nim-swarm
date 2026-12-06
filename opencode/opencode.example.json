@@ -60,20 +60,6 @@
       }
     }
   },
-  "default_agent": "swarm",
-  "model": "nim-proxy/architect",
-  "agents": {
-    "explore": {
-      "model": "nim-proxy/fast"
-    },
-    "general": {
-      "model": "nim-proxy/coder"
-    },
-    "plan": {
-      "model": "nim-proxy/architect"
-    },
-    "build": {
-      "model": "nim-proxy/coder"
-    }
-  }
+  "default_agent": "build",
+  "model": "nvidia/thinkingmachines/inkling-2-small"
 }
