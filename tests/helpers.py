@@ -20,7 +20,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
-SWARM_ENTRY = [sys.executable, str(ROOT / "src" / "swarm.py")]
+SWARM_ENTRY = [sys.executable, "-m", "nim_swarm"]
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -54,6 +54,7 @@ def base_env(tmp: Path) -> dict[str, str]:
     env["LITELLM_MASTER_KEY"] = "test"
     env["SWARM_PROXY_PORT"] = "1"  # nothing listens; tests that need a reviewer override it
     env["FAKE_OC_PLAN"] = str(tmp / "oc_plan.json")
+    env["PYTHONPATH"] = str(ROOT / "src")
     env.pop("SWARM_EXTRA_SKILLS_DIR", None)
     return env
 

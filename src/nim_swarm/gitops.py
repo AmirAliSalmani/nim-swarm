@@ -1,0 +1,112 @@
+"""nim_swarm.gitops."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+from pathlib import Path
+
+from .common import WORKTREE_ROOT, run_cmd
+from .scope import normalize_rel
+
+
+def git_root(start: Path | None = None) -> Path:
+    res = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=start or Path.cwd(), timeout=15)
+    if res.returncode != 0:
+        raise RuntimeError("Current directory is not inside a Git repository.")
+    return Path(res.stdout.strip()).resolve()
+
+
+def git_head(repo: Path) -> str:
+    res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo, timeout=15)
+    if res.returncode != 0:
+        raise RuntimeError(f"Repository has no commits yet: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def git_current_branch(repo: Path) -> str:
+    res = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, timeout=15)
+    return res.stdout.strip() if res.returncode == 0 else "main"
+
+
+def collect_modified_files(wt: Path, base_commit: str) -> list[str]:
+    files: set[str] = set()
+    diff_res = run_cmd(["git", "diff", "--name-only", "-z", f"{base_commit}..HEAD"], cwd=wt, timeout=30)
+    if diff_res.returncode == 0 and diff_res.stdout:
+        for entry in diff_res.stdout.split("\x00"):
+            if entry:
+                files.add(normalize_rel(entry))
+
+    st_res = run_cmd(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=wt, timeout=30)
+    if st_res.returncode != 0:
+        raise RuntimeError(f"git status failed: {st_res.stderr}")
+
+    tokens = st_res.stdout.split("\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        code = tok[:2]
+        path_part = tok[3:]
+        if path_part:
+            files.add(normalize_rel(path_part))
+        if code[0] in ("R", "C") or code[1] in ("R", "C"):
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                files.add(normalize_rel(tokens[i + 1]))
+            i += 2
+        else:
+            i += 1
+
+    return [f for f in sorted(files) if not ("__pycache__" in f.split("/") or f.endswith(".pyc"))]
+
+
+def worktree_path_for(repo: Path, suffix: str) -> Path:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", repo.name)[:24]
+    h = hashlib.sha1(str(repo).encode("utf-8")).hexdigest()[:8]
+    return WORKTREE_ROOT / f"{slug}-{h}" / suffix
+
+
+def prepare_worktree(repo: Path, wt: Path, branch: str, base_commit: str, reset: bool = False) -> None:
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    if wt.exists():
+        if reset:
+            run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=30)
+            if wt.exists():
+                shutil.rmtree(wt, ignore_errors=True)
+        else:
+            return
+    if reset:
+        run_cmd(["git", "branch", "-D", branch], cwd=repo, timeout=15)
+
+    br_check = run_cmd(["git", "rev-parse", "--verify", branch], cwd=repo, timeout=15)
+    if br_check.returncode == 0:
+        res = run_cmd(["git", "worktree", "add", str(wt), branch], cwd=repo, timeout=30)
+    else:
+        res = run_cmd(["git", "worktree", "add", "-b", branch, str(wt), base_commit], cwd=repo, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
+
+
+def remove_worktree(repo: Path, wt: Path) -> None:
+    if wt.exists():
+        run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=30)
+        if wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+    run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15)
+
+
+def commit_worktree_changes(wt: Path, message: str) -> str:
+    run_cmd(["git", "add", "-A"], cwd=wt, timeout=20)
+    diff_cached = run_cmd(["git", "diff", "--cached", "--quiet"], cwd=wt, timeout=20)
+    if diff_cached.returncode != 0:
+        res = run_cmd(
+            ["git", "-c", "user.name=Swarm Worker", "-c", "user.email=swarm@local", "commit", "-m", message],
+            cwd=wt,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"git commit failed: {res.stderr.strip()}")
+    return git_head(wt)

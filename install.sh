@@ -8,7 +8,10 @@ mkdir -p "$HOME/.config/nim-swarm" "$HOME/.local/share/nim-swarm" "$HOME/.local/
 
 # OpenCode NIM Swarm
 [[ -f "$ROOT/bin/swarm" ]] && cp "$ROOT/bin/swarm" "$HOME/.local/bin/swarm" && chmod +x "$HOME/.local/bin/swarm" && ln -sf "$HOME/.local/bin/swarm" "$HOME/.local/bin/sw"
-[[ -f "$ROOT/src/swarm.py" ]] && cp "$ROOT/src/swarm.py" "$HOME/.local/share/nim-swarm/swarm.py" && chmod +x "$HOME/.local/share/nim-swarm/swarm.py"
+if [[ -d "$ROOT/src/nim_swarm" ]]; then
+  rm -rf "$HOME/.local/share/nim-swarm/nim_swarm" "$HOME/.local/share/nim-swarm/swarm.py"
+  cp -r "$ROOT/src/nim_swarm" "$HOME/.local/share/nim-swarm/nim_swarm"
+fi
 [[ -f "$ROOT/config/litellm.config.yaml" ]] && cp "$ROOT/config/litellm.config.yaml" "$HOME/.config/nim-swarm/config.yaml"
 [[ -f "$ROOT/opencode/agents/swarm.md" ]] && cp "$ROOT/opencode/agents/swarm.md" "$HOME/.config/opencode/agents/swarm.md"
 [[ -f "$ROOT/opencode/commands/swarm.md" ]] && cp "$ROOT/opencode/commands/swarm.md" "$HOME/.config/opencode/commands/swarm.md"

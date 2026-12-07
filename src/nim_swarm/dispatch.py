@@ -1,0 +1,444 @@
+"""nim_swarm.dispatch."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, throttle_aggregate_rpm
+from .cli import cmd_status
+from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
+from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, prepare_worktree, remove_worktree, worktree_path_for
+from .review import call_litellm_json, run_independent_review
+from .scope import check_write_scope
+from .skills import load_task_skills, save_skills_catalog, scan_skills
+from .tasks import load_tasks_doc, save_tasks_doc, validate_tasks_doc
+from .verify import capture_baseline, run_verify_cmds
+
+
+def execute_single_task(
+    repo: Path,
+    doc: dict[str, Any],
+    task: dict[str, Any],
+    lane_model: str,
+    base_commit: str,
+    port: int,
+    token: str,
+    worker_label: str,
+    catalog: dict[str, Any],
+    skip_review: bool = False,
+) -> dict[str, Any]:
+    tid = task["id"]
+    branch = f"agent/{tid.lower()}"
+    wt = worktree_path_for(repo, tid.lower())
+    max_attempts = int(task.get("max_attempts") or 3)
+    attempt = int(task.get("attempts") or 0) + 1
+    risk = str(task.get("risk") or "medium").lower()
+    model_alias, escalated = choose_model_for_attempt(task, lane_model, attempt)
+
+    task["attempts"] = attempt
+    task["status"] = "RUNNING"
+    task["branch"] = branch
+    task["base_commit"] = base_commit
+    task["assigned_model"] = model_alias
+    task["started_at"] = utc_now()
+    save_tasks_doc(repo, doc)
+
+    if escalated:
+        emit_event(repo, "TASK_ESCALATED", task_id=tid, attempt=attempt, model=model_alias)
+    emit_event(repo, "TASK_STARTED", task_id=tid, attempt=attempt, worker=worker_label, model=model_alias, risk=risk)
+
+    prepare_worktree(repo, wt, branch, base_commit, reset=(attempt == 1))
+
+    skill_block, loaded_skills, skill_warnings = load_task_skills(repo, task, catalog)
+    for w in skill_warnings:
+        print(f"[{tid}] SKILL WARNING: {w}", flush=True)
+
+    spec_excerpt = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else ""
+    prior_feedback = task.get("last_feedback") or ""
+    prompt = (
+        f"You are executing task {tid}: {task['title']}.\n"
+        f"Contract version: {doc.get('contract_version', 1)} | Risk: {risk}.\n\n"
+        f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
+        f"Acceptance criteria:\n"
+        + "\n".join(f"- {c}" for c in task.get("acceptance_criteria", []))
+        + skill_block
+        + "\n\nSTRICT RULES:\n"
+        f"1. You may ONLY create or modify files matching write_scope: {json.dumps(task['write_scope'])}.\n"
+        f"2. Do NOT modify SPEC.md, tasks.yaml, opencode.json, or any file outside write_scope.\n"
+        f"3. Do NOT run git push.\n"
+        f"4. After editing, run these verification commands and ensure all pass:\n"
+        + "\n".join(f"   - {c}" for c in task["verify_cmds"])
+    )
+    if prior_feedback:
+        prompt += f"\n\nPREVIOUS ATTEMPT FEEDBACK (fix all items):\n{prior_feedback}\n"
+
+    jsonl_log = repo / SWARM_DIR_NAME / f"{tid}_attempt{attempt}.jsonl"
+    stderr_log = repo / SWARM_DIR_NAME / f"{tid}_attempt{attempt}.stderr"
+
+    throttle_aggregate_rpm()
+    t0 = time.monotonic()
+    oc_env = clean_env({"LITELLM_MASTER_KEY": token})
+    oc_timeout = int(task.get("max_runtime_seconds") or 600)
+    oc_rc = -1
+    timed_out = False
+    cmd = opencode_run_cmd(model_alias, f"{tid} [{model_alias}] #{attempt}", prompt)
+
+    try:
+        with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "w", encoding="utf-8") as ferr:
+            proc = subprocess.run(cmd, cwd=str(wt), stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
+            oc_rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        oc_rc = 124
+
+    if not timed_out and oc_rc != 0 and "--standalone" not in cmd and jsonl_log.stat().st_size == 0:
+        cmd_fb = [
+            "opencode", "run", "--standalone", "--auto", "--archived",
+            "--model", f"nim-proxy/{model_alias}", "--format", "json", prompt,
+        ]
+        try:
+            with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "a", encoding="utf-8") as ferr:
+                proc = subprocess.run(cmd_fb, cwd=str(wt), stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
+                oc_rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            oc_rc = 124
+
+    total_sec = round(time.monotonic() - t0, 2)
+    oc_stats = parse_opencode_jsonl(jsonl_log)
+    if oc_stats.get("session_id"):
+        task["session_id"] = oc_stats["session_id"]
+
+    changed_files = collect_modified_files(wt, base_commit)
+    scope_ok, unauthorized = check_write_scope(changed_files, task["write_scope"])
+
+    tests_passed = False
+    ci_log = ""
+    fail_sig = ""
+    commit_hash = None
+    review_status = "SKIPPED"
+    review_payload: dict[str, Any] | None = None
+    review_meta: dict[str, Any] = {}
+
+    if timed_out:
+        task["last_feedback"] = f"Worker timed out after {oc_timeout}s."
+        task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "TASK_TIMEOUT", task_id=tid, attempt=attempt, model=model_alias)
+    elif not scope_ok:
+        task["last_feedback"] = f"REJECTED: Unauthorized files outside write_scope: {unauthorized}. Worktree reset."
+        prepare_worktree(repo, wt, branch, base_commit, reset=True)
+        task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "SCOPE_REJECTED", task_id=tid, attempt=attempt, unauthorized=unauthorized)
+    elif not changed_files:
+        task["last_feedback"] = f"REJECTED: Worker produced no file changes (last_error={oc_stats.get('last_error')})."
+        task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        emit_event(repo, "TASK_EMPTY", task_id=tid, attempt=attempt)
+    else:
+        tests_passed, ci_log, fail_sig = run_verify_cmds(wt, task["verify_cmds"])
+        if not tests_passed:
+            prev_sig = task.get("last_fail_sig")
+            task["last_fail_sig"] = fail_sig
+            task["last_feedback"] = f"Deterministic verification failed:\n{ci_log[-3000:]}"
+            emit_event(repo, "TESTS_FAILED", task_id=tid, attempt=attempt, fail_sig=fail_sig)
+            if prev_sig and prev_sig == fail_sig:
+                task["last_feedback"] += "\n[NO-PROGRESS DETECTOR]: Identical failure repeated. Escalating."
+                task["status"] = "NEEDS_HUMAN"
+                emit_event(repo, "NO_PROGRESS_HALT", task_id=tid, attempt=attempt, fail_sig=fail_sig)
+            else:
+                task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+        else:
+            emit_event(repo, "TESTS_PASSED", task_id=tid, attempt=attempt)
+            skill_tags = ",".join(s["name"] for s in loaded_skills) or "none"
+            commit_msg = f"{tid}: {task['title']} (attempt {attempt}, model={model_alias}, skills={skill_tags})"
+            commit_hash = commit_worktree_changes(wt, commit_msg)
+            task["commit_hash"] = commit_hash
+            task["last_fail_sig"] = ""
+            emit_event(repo, "COMMIT_CREATED", task_id=tid, commit=commit_hash[:8], model=model_alias)
+
+            if skip_review:
+                review_status = "SKIPPED"
+                task["status"] = "AWAITING_APPROVAL" if risk == "high" else "APPROVED"
+            else:
+                diff_res = run_cmd(["git", "diff", f"{base_commit}..{commit_hash}"], cwd=wt, timeout=30)
+                review_status, review_payload, review_meta = run_independent_review(
+                    repo, task, diff_res.stdout, ci_log, port, token
+                )
+                task["review"] = review_payload or {"error": review_meta.get("error")}
+                if review_status == "APPROVE":
+                    if risk == "high":
+                        task["status"] = "AWAITING_APPROVAL"
+                        emit_event(repo, "APPROVAL_REQUIRED", task_id=tid, commit=commit_hash[:8], risk=risk)
+                    else:
+                        task["status"] = "APPROVED"
+                        emit_event(repo, "REVIEW_APPROVED", task_id=tid, commit=commit_hash[:8], reviewer=review_meta.get("actual_model"))
+                    task["last_feedback"] = ""
+                elif review_status == "NEEDS_REVIEW":
+                    task["status"] = "NEEDS_REVIEW"
+                    task["last_feedback"] = f"Independent reviewer unavailable: {review_meta.get('error')}"
+                    emit_event(repo, "REVIEW_UNAVAILABLE", task_id=tid, error=review_meta.get("error"))
+                else:
+                    task["last_feedback"] = json.dumps(review_payload, indent=2)
+                    task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
+                    emit_event(repo, "REVIEW_REJECTED", task_id=tid, attempt=attempt, blocking=(review_payload or {}).get("blocking", []))
+
+    save_tasks_doc(repo, doc)
+
+    metric = {
+        "timestamp": utc_now(),
+        "task_id": tid,
+        "attempt": attempt,
+        "worker": worker_label,
+        "logical_model": model_alias,
+        "escalated": escalated,
+        "risk": risk,
+        "skills_used": [s["name"] for s in loaded_skills],
+        "skill_hashes": {s["name"]: s["version_hash"] for s in loaded_skills},
+        "oc_exit_code": oc_rc,
+        "timed_out": timed_out,
+        "total_seconds": total_sec,
+        "input_tokens": oc_stats["input_tokens"],
+        "output_tokens": oc_stats["output_tokens"],
+        "reasoning_tokens": oc_stats["reasoning_tokens"],
+        "tool_calls": oc_stats["tool_calls"],
+        "tool_errors": oc_stats["tool_errors"],
+        "api_errors": oc_stats["api_errors"],
+        "changed_files": changed_files,
+        "write_scope_ok": scope_ok,
+        "unauthorized_files": unauthorized,
+        "tests_passed": tests_passed,
+        "review_status": review_status,
+        "reviewer_model": review_meta.get("actual_model"),
+        "reviewer_seconds": review_meta.get("total_seconds"),
+        "commit": commit_hash,
+        "final_status": task["status"],
+    }
+    append_jsonl(repo / SWARM_DIR_NAME / "metrics.jsonl", metric)
+    print(
+        f"[{tid}] att={attempt} {worker_label} ({model_alias}{'*ESC' if escalated else ''}) | "
+        f"skills={metric['skills_used']} | {total_sec}s | scope={'OK' if scope_ok else 'FAIL'} | "
+        f"tests={'PASS' if tests_passed else 'FAIL'} | review={review_status} | status={task['status']}",
+        flush=True,
+    )
+    return metric
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    repo = git_root()
+    port = int(os.environ.get("SWARM_PROXY_PORT", "4000"))
+    token = os.environ.get("LITELLM_MASTER_KEY", "")
+    if not token:
+        raise RuntimeError("LITELLM_MASTER_KEY not set in environment.")
+
+    lock = acquire_repo_lock(repo)
+    try:
+        catalog = scan_skills()
+        save_skills_catalog(repo, catalog)
+        doc = load_tasks_doc(repo)
+        errs = validate_tasks_doc(doc, catalog)
+        if errs:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+
+        recovered = 0
+        for t in doc["tasks"]:
+            if t.get("status") == "RUNNING":
+                t["status"] = "CHANGES_REQUIRED"
+                t["last_feedback"] = "Recovered from interrupted previous dispatcher run."
+                recovered += 1
+        if recovered:
+            save_tasks_doc(repo, doc)
+            emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
+            print(f"Recovered {recovered} interrupted task(s).")
+
+        base_commit = git_head(repo)
+        baseline = capture_baseline(repo, doc)
+        emit_event(repo, "RUN_STARTED", commit=base_commit[:8], max_workers=args.max_workers, skills_indexed=catalog["count"])
+        print(f"Baseline at {base_commit[:8]} (all_passed={baseline['all_passed']}) | {catalog['count']} skills indexed.", flush=True)
+
+        max_workers = max(1, min(2, int(args.max_workers)))
+        worker_models = ["coder", "coder-b"]
+
+        while True:
+            # Respect Pause control between waves
+            announced_pause = False
+            while read_control(repo).get("paused"):
+                if not announced_pause:
+                    print("Run is PAUSED. Run 'sw resume' or click Resume in dashboard...", flush=True)
+                    announced_pause = True
+                time.sleep(2)
+
+            doc = load_tasks_doc(repo)
+            by_id = {t["id"]: t for t in doc["tasks"]}
+            runnable = []
+            for t in doc["tasks"]:
+                st = t.get("status", "READY")
+                if st not in ("READY", "CHANGES_REQUIRED"):
+                    continue
+                if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
+                    t["status"] = "NEEDS_HUMAN"
+                    save_tasks_doc(repo, doc)
+                    continue
+                deps = t.get("depends_on") or []
+                if all(by_id[d].get("status") in ("APPROVED", "INTEGRATED") for d in deps):
+                    runnable.append(t)
+
+            if not runnable:
+                break
+
+            batch = runnable[:max_workers]
+            print(f"\nDispatching wave ({len(batch)} parallel task(s)): {[t['id'] for t in batch]}", flush=True)
+
+            if len(batch) == 1:
+                t = batch[0]
+                execute_single_task(repo, doc, t, worker_models[0], base_commit, port, token, "worker-A", catalog, skip_review=args.skip_review)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    futs = []
+                    for idx, t in enumerate(batch):
+                        lane_model = worker_models[idx % len(worker_models)]
+                        label = f"worker-{'A' if idx == 0 else 'B'}"
+                        futs.append(
+                            pool.submit(execute_single_task, repo, doc, t, lane_model, base_commit, port, token, label, catalog, args.skip_review)
+                        )
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+
+            if args.once:
+                break
+
+        cmd_status(args)
+        unfinished = [t["id"] for t in doc["tasks"] if t.get("status") not in ("APPROVED", "INTEGRATED")]
+        emit_event(repo, "RUN_FINISHED", unfinished=unfinished)
+        return 0 if not unfinished else 2
+    finally:
+        lock.close()
+
+
+def cmd_race(args: argparse.Namespace) -> int:
+    repo = git_root()
+    port = int(os.environ.get("SWARM_PROXY_PORT", "4000"))
+    token = os.environ.get("LITELLM_MASTER_KEY", "")
+    if not token:
+        raise RuntimeError("LITELLM_MASTER_KEY not set in environment.")
+
+    lock = acquire_repo_lock(repo)
+    try:
+        catalog = scan_skills()
+        save_skills_catalog(repo, catalog)
+        doc = load_tasks_doc(repo)
+        errs = validate_tasks_doc(doc, catalog)
+        if errs:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+
+        matches = [t for t in doc["tasks"] if t["id"] == args.task_id]
+        if not matches:
+            print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
+            return 1
+        task = matches[0]
+        base_commit = git_head(repo)
+        capture_baseline(repo, doc)
+        skill_block, _, _ = load_task_skills(repo, task, catalog)
+        emit_event(repo, "RACE_STARTED", task_id=task["id"])
+
+        def run_candidate(slot: str, model_alias: str) -> dict[str, Any]:
+            branch = f"race/{task['id'].lower()}-{slot.lower()}"
+            wt = worktree_path_for(repo, f"race-{task['id'].lower()}-{slot.lower()}")
+            prepare_worktree(repo, wt, branch, base_commit, reset=True)
+            spec_excerpt = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else ""
+            prompt = (
+                f"Execute task {task['id']}: {task['title']}.\n"
+                f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
+                f"Acceptance criteria:\n" + "\n".join(f"- {c}" for c in task["acceptance_criteria"])
+                + skill_block
+                + f"\n\nSTRICT: Only modify files matching {json.dumps(task['write_scope'])}. "
+                f"Do NOT run git push. Verify with: {json.dumps(task['verify_cmds'])}."
+            )
+            jsonl_log = repo / SWARM_DIR_NAME / f"race_{task['id']}_{slot}.jsonl"
+            t0 = time.monotonic()
+            cmd = opencode_run_cmd(model_alias, f"RACE-{slot} {task['id']} [{model_alias}]", prompt)
+            with open(jsonl_log, "w", encoding="utf-8") as fout:
+                proc = subprocess.run(
+                    cmd, cwd=str(wt), stdout=fout, stderr=subprocess.PIPE,
+                    timeout=int(task.get("max_runtime_seconds") or 600),
+                    env=clean_env({"LITELLM_MASTER_KEY": token}),
+                )
+            elapsed = round(time.monotonic() - t0, 2)
+            changed = collect_modified_files(wt, base_commit)
+            scope_ok, unauth = check_write_scope(changed, task["write_scope"])
+            tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"]) if (scope_ok and changed) else (False, "Skipped", "")
+            commit = commit_worktree_changes(wt, f"race {slot}: {task['id']} ({model_alias})") if (scope_ok and tests_ok) else None
+            diff_txt = run_cmd(["git", "diff", f"{base_commit}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
+            return {
+                "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),
+                "rc": proc.returncode, "elapsed": elapsed, "scope_ok": scope_ok,
+                "unauthorized": unauth, "tests_ok": tests_ok, "ci_log": ci_log,
+                "commit": commit, "diff": diff_txt,
+            }
+
+        print(f"Launching Blind Best-of-2 race for {task['id']} (coder vs coder-alt)...", flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(run_candidate, "A", "coder")
+            fb = pool.submit(run_candidate, "B", "coder-alt")
+            res_a, res_b = fa.result(), fb.result()
+
+        passing = [r for r in (res_a, res_b) if r["scope_ok"] and r["tests_ok"] and r["commit"]]
+        if not passing:
+            task["status"] = "NEEDS_HUMAN"
+            task["last_feedback"] = "Blind Best-of-2: Neither candidate passed write-scope + tests."
+            save_tasks_doc(repo, doc)
+            return 2
+
+        if len(passing) == 1:
+            winner = passing[0]
+            r_status, r_payload, _ = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
+            task["branch"] = winner["branch"]
+            task["base_commit"] = base_commit
+            task["commit_hash"] = winner["commit"]
+            task["assigned_model"] = winner["model"]
+            task["status"] = "APPROVED" if r_status == "APPROVE" else r_status
+            task["review"] = r_payload
+            save_tasks_doc(repo, doc)
+            return 0 if task["status"] == "APPROVED" else 2
+
+        sys_p = (
+            "You are a blind, read-only code judge comparing Candidate A and Candidate B (both passed tests). "
+            'Return ONLY valid JSON: {"winner": "A" | "B" | "NONE", "rationale": str, "blocking_issues": [str]}'
+        )
+        usr_p = (
+            f"## TASK {task['id']}: {task['title']}\n"
+            f"## CANDIDATE A DIFF\n```diff\n{res_a['diff'][:18000]}\n```\n\n"
+            f"## CANDIDATE B DIFF\n```diff\n{res_b['diff'][:18000]}\n```\n"
+        )
+        ok, judged, meta = call_litellm_json(port, token, "reviewer", sys_p, usr_p)
+        if not ok or not judged or judged.get("winner") not in ("A", "B"):
+            task["status"] = "NEEDS_REVIEW"
+            task["last_feedback"] = f"Blind judge unavailable: {judged or meta.get('error')}"
+            save_tasks_doc(repo, doc)
+            return 2
+
+        winner = res_a if judged["winner"] == "A" else res_b
+        loser = res_b if judged["winner"] == "A" else res_a
+        remove_worktree(repo, Path(loser["wt"]))
+        task["branch"] = winner["branch"]
+        task["base_commit"] = base_commit
+        task["commit_hash"] = winner["commit"]
+        task["assigned_model"] = winner["model"]
+        task["status"] = "AWAITING_APPROVAL" if str(task.get("risk", "medium")).lower() == "high" else "APPROVED"
+        task["review"] = judged
+        save_tasks_doc(repo, doc)
+        emit_event(repo, "RACE_COMPLETED", task_id=task["id"], winner=winner["slot"], model=winner["model"])
+        print(f"Blind judge picked Candidate {winner['slot']} ({winner['model']}): {judged.get('rationale','')[:160]}")
+        return 0
+    finally:
+        lock.close()

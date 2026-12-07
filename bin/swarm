@@ -17,6 +17,7 @@ export NO_PROXY="127.0.0.1,localhost,::1"
 export no_proxy="127.0.0.1,localhost,::1"
 export LITELLM_LOCAL_MODEL_COST_MAP="True"
 export SWARM_PROXY_PORT="$PROXY_PORT"
+export PYTHONPATH="$SHARE_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -f "$CONF_DIR/keys.env" ]]; then
   set -a
@@ -86,7 +87,7 @@ interactive_menu() {
   echo ""
   echo "================ NIM SWARM v1.5 MENU ================"
   if [[ -f "tasks.yaml" ]]; then
-    "$py_bin" "$SHARE_DIR/swarm.py" status
+    "$py_bin" -m nim_swarm status
   else
     echo "No tasks.yaml here yet (pick option 9 to initialize)."
   fi
@@ -106,15 +107,15 @@ interactive_menu() {
   read -rp "Choose an option [1]: " choice
   choice="${choice:-1}"
   case "$choice" in
-    1) exec "$py_bin" "$SHARE_DIR/swarm.py" ui ;;
+    1) exec "$py_bin" -m nim_swarm ui ;;
     2) ensure_opencode_service; exec opencode pair ;;
-    3) ensure_opencode_service; exec "$py_bin" "$SHARE_DIR/swarm.py" run --max-workers 2 ;;
-    4) exec "$py_bin" "$SHARE_DIR/swarm.py" watch ;;
+    3) ensure_opencode_service; exec "$py_bin" -m nim_swarm run --max-workers 2 ;;
+    4) exec "$py_bin" -m nim_swarm watch ;;
     5) ensure_opencode_service; exec opencode --agent swarm ;;
-    6) exec "$py_bin" "$SHARE_DIR/swarm.py" skills ;;
-    7) exec "$py_bin" "$SHARE_DIR/swarm.py" validate ;;
-    8) exec "$py_bin" "$SHARE_DIR/swarm.py" merge ;;
-    9) exec "$py_bin" "$SHARE_DIR/swarm.py" init ;;
+    6) exec "$py_bin" -m nim_swarm skills ;;
+    7) exec "$py_bin" -m nim_swarm validate ;;
+    8) exec "$py_bin" -m nim_swarm merge ;;
+    9) exec "$py_bin" -m nim_swarm init ;;
     0) stop_proxy ;;
     q|Q) exit 0 ;;
     *) echo "Invalid option."; exit 1 ;;
@@ -127,13 +128,13 @@ PY_BIN="$(pick_python)"
 
 case "$CMD" in
   menu|start) interactive_menu "$PY_BIN" ;;
-  ui)         ensure_proxy; ensure_opencode_service; exec "$PY_BIN" "$SHARE_DIR/swarm.py" ui "$@" ;;
+  ui)         ensure_proxy; ensure_opencode_service; exec "$PY_BIN" -m nim_swarm ui "$@" ;;
   pair)       ensure_proxy; ensure_opencode_service; exec opencode pair "$@" ;;
   arch)       ensure_proxy; ensure_opencode_service; exec opencode --agent swarm "$@" ;;
-  watch)      exec "$PY_BIN" "$SHARE_DIR/swarm.py" watch ;;
-  run|race)   ensure_proxy; ensure_opencode_service; exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@" ;;
+  watch)      exec "$PY_BIN" -m nim_swarm watch ;;
+  run|race)   ensure_proxy; ensure_opencode_service; exec "$PY_BIN" -m nim_swarm "$CMD" "$@" ;;
   init|skills|validate|status|merge|pause|resume|approve|retry)
-              exec "$PY_BIN" "$SHARE_DIR/swarm.py" "$CMD" "$@" ;;
+              exec "$PY_BIN" -m nim_swarm "$CMD" "$@" ;;
   proxy-start) ensure_proxy ;;
   proxy-stop)  stop_proxy ;;
   *) echo "Unknown command: $CMD (run 'sw' for menu)" >&2; exit 1 ;;

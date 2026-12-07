@@ -1,0 +1,110 @@
+"""nim_swarm.agents."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from .common import REQUEST_TIMESTAMPS, RPM_LOCK
+
+
+def throttle_aggregate_rpm(max_rpm: int = 30) -> None:
+    with RPM_LOCK:
+        now = time.monotonic()
+        REQUEST_TIMESTAMPS[:] = [t for t in REQUEST_TIMESTAMPS if now - t < 60.0]
+        if len(REQUEST_TIMESTAMPS) >= max_rpm:
+            sleep_for = max(0.5, 60.0 - (now - REQUEST_TIMESTAMPS[0]) + 0.2)
+            time.sleep(sleep_for)
+            now = time.monotonic()
+            REQUEST_TIMESTAMPS[:] = [t for t in REQUEST_TIMESTAMPS if now - t < 60.0]
+        REQUEST_TIMESTAMPS.append(time.monotonic())
+
+
+def parse_opencode_jsonl(jsonl_path: Path) -> dict[str, Any]:
+    stats: dict[str, Any] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "api_errors": 0,
+        "steps": 0,
+        "last_error": None,
+        "session_id": None,
+        "events": [],
+    }
+    if not jsonl_path.exists():
+        return stats
+    for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("sessionID") and not stats["session_id"]:
+            stats["session_id"] = ev["sessionID"]
+        etype = ev.get("type")
+        part = ev.get("part") or {}
+        if etype == "step_finish":
+            stats["steps"] += 1
+            toks = part.get("tokens") or {}
+            stats["input_tokens"] += int(toks.get("input") or 0)
+            stats["output_tokens"] += int(toks.get("output") or 0)
+            stats["reasoning_tokens"] += int(toks.get("reasoning") or 0)
+            stats["events"].append(
+                f"step_finish ({part.get('reason','done')}) in={toks.get('input',0)} out={toks.get('output',0)}"
+            )
+        elif etype == "tool_use":
+            stats["tool_calls"] += 1
+            tool_name = part.get("tool") or "tool"
+            state = part.get("state") or {}
+            inp = state.get("input") or {}
+            detail = inp.get("path") or inp.get("command") or inp.get("pattern") or ""
+            if isinstance(detail, str) and len(detail) > 90:
+                detail = detail[:87] + "..."
+            meta = (state.get("metadata") or {}).get("metadata") or {}
+            is_err = state.get("status") == "error" or (
+                isinstance(meta.get("exit"), int) and meta.get("exit") != 0
+            )
+            if is_err:
+                stats["tool_errors"] += 1
+            stats["events"].append(f"[{'ERR' if is_err else 'TOOL'}] {tool_name}: {detail}")
+        elif etype == "text":
+            txt = (part.get("text") or "").strip().splitlines()
+            if txt:
+                stats["events"].append(f"[TEXT] {txt[0][:100]}")
+        elif etype == "error":
+            stats["api_errors"] += 1
+            err = ev.get("error") or {}
+            msg = err.get("message") or str(err)[:160]
+            stats["last_error"] = msg
+            stats["events"].append(f"[ERROR] {msg[:120]}")
+    stats["events"] = stats["events"][-14:]
+    return stats
+
+
+def opencode_run_cmd(model_alias: str, title: str, prompt: str) -> list[str]:
+    cmd = ["opencode", "run", "--auto", "--title", title, "--model", f"nim-proxy/{model_alias}", "--format", "json"]
+    if os.environ.get("SWARM_STANDALONE") == "1":
+        cmd.insert(2, "--standalone")
+        cmd.insert(3, "--archived")
+    cmd.append(prompt)
+    return cmd
+
+
+def choose_model_for_attempt(task: dict[str, Any], lane_model: str, attempt: int) -> tuple[str, bool]:
+    """Automatic escalation: Attempt 1 uses lane model, Attempt 2 escalates to architect, Attempt 3+ to coder-alt."""
+    if attempt == 1:
+        return str(task.get("preferred_model") or lane_model), False
+    if attempt == 2:
+        prev = str(task.get("assigned_model") or lane_model)
+        nxt = "architect" if prev != "architect" else "coder-alt"
+        return nxt, (nxt != prev)
+    prev = str(task.get("assigned_model") or lane_model)
+    nxt = "coder-alt" if prev != "coder-alt" else "coder"
+    return nxt, (nxt != prev)
