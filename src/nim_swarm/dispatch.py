@@ -290,6 +290,31 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     return metric
 
 
+def run_task_safely(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: RunContext) -> dict[str, Any] | None:
+    """Run one task; an unexpected exception parks that task instead of killing the run."""
+    attempts_before = int(store.get(task_id).get("attempts") or 0)
+    try:
+        return execute_single_task(store, task_id, lane, ctx)
+    except Exception as e:  # noqa: BLE001 - deliberate containment boundary
+        msg = f"internal error: {type(e).__name__}: {e}"
+
+        def park(d: dict[str, Any]) -> None:
+            for t in d["tasks"]:
+                if t["id"] == task_id:
+                    t["attempts"] = attempts_before
+                    t["internal_errors"] = int(t.get("internal_errors") or 0) + 1
+                    if t["internal_errors"] >= 2:
+                        t["status"] = "NEEDS_HUMAN"
+                    else:
+                        t["status"] = "CHANGES_REQUIRED" if attempts_before else "READY"
+                    t["last_feedback"] = msg
+
+        store.update_doc(park)
+        emit_event(ctx.repo, "TASK_INTERNAL_ERROR", task_id=task_id, error=msg)
+        print(f"[{task_id}] {msg}", flush=True)
+        return None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     repo = git_root()
     port = int(os.environ.get("SWARM_PROXY_PORT", "4000"))
@@ -365,10 +390,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"\nDispatching wave ({len(batch)} parallel task(s)): {[t['id'] for t in batch]}", flush=True)
 
             if len(batch) == 1:
-                execute_single_task(store, batch[0]["id"], LANES[0], ctx)
+                run_task_safely(store, batch[0]["id"], LANES[0], ctx)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                    futs = [pool.submit(execute_single_task, store, t["id"], LANES[idx % len(LANES)], ctx)
+                    futs = [pool.submit(run_task_safely, store, t["id"], LANES[idx % len(LANES)], ctx)
                             for idx, t in enumerate(batch)]
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()

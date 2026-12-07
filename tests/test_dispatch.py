@@ -164,3 +164,27 @@ class CrashRecoveryTest(RepoCase):
         rows = [m for m in metrics(self.repo) if m["task_id"] == "A"]
         self.assertEqual(rows[-1]["attempt"], 1)
         self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "APPROVED")
+
+
+class InternalErrorTest(RepoCase):
+    def test_internal_error_does_not_kill_run(self):
+        from unittest import mock
+        write_tasks(self.repo, [
+            {"id": "D", "title": "d", "write_scope": ["src/d.py"], "verify_cmds": ["true"]},
+            {"id": "E", "title": "e", "write_scope": ["src/e.py"], "verify_cmds": ["true"]},
+        ])
+        top = Path(git(self.repo, "rev-parse", "--show-toplevel"))
+        with mock.patch.dict("os.environ", {"SWARM_WORKTREE_ROOT": str(self.tmp / "wt")}):
+            blocker = gitops.worktree_path_for(top, "e")
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text("not a directory\n")
+        plan = {"D": {"write": {"src/d.py": "D\n"}}, "E": {"write": {"src/e.py": "E\n"}}}
+        res = run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        tasks = tasks_by_id(self.repo)
+        out = res.stdout + res.stderr
+        self.assertEqual(tasks["D"]["status"], "APPROVED", out)
+        self.assertEqual(tasks["E"]["status"], "NEEDS_HUMAN", out)
+        self.assertEqual(int(tasks["E"].get("attempts") or 0), 0)
+        self.assertIn("internal error", tasks["E"]["last_feedback"])
+        self.assertNotIn("RUNNING", [t["status"] for t in tasks.values()])
