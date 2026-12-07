@@ -96,6 +96,8 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
             a, b = tids[i], tids[j]
             if a in anc_map[b] or b in anc_map[a]:
                 continue
+            if "INTEGRATED" in (by_id[a].get("status"), by_id[b].get("status")):
+                continue
             ov = scopes_overlap(by_id[a].get("write_scope") or [], by_id[b].get("write_scope") or [])
             if ov:
                 errors.append(f"Parallel write_scope collision between {a} and {b}: {ov}.")

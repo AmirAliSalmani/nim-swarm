@@ -62,7 +62,6 @@ class RegressionTest(unittest.TestCase):
         files = git(self.repo, "ls-tree", "-r", "--name-only", "agent/a").split()
         self.assertNotIn("build/out.txt", files)
 
-    @unittest.expectedFailure
     def test_followup_task_may_touch_integrated_files(self):  # H1b
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]}])
         self.run_ok("run", "--skip-review", plan={"A": {"write": {"src/a.py": "A = 1\n"}}})
