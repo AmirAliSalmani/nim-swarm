@@ -110,3 +110,35 @@ def commit_worktree_changes(wt: Path, message: str) -> str:
         if res.returncode != 0:
             raise RuntimeError(f"git commit failed: {res.stderr.strip()}")
     return git_head(wt)
+
+
+def branch_exists(repo: Path, branch: str) -> bool:
+    return run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo, timeout=15).returncode == 0
+
+
+def rev_parse(repo: Path, rev: str) -> str:
+    res = run_cmd(["git", "rev-parse", "--verify", f"{rev}^{{commit}}"], cwd=repo, timeout=15)
+    if res.returncode != 0:
+        raise RuntimeError(f"Unknown revision {rev}: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    return run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=repo, timeout=15).returncode == 0
+
+
+def branch_contains(repo: Path, branch: str, commit: str) -> bool:
+    return is_ancestor(repo, commit, f"refs/heads/{branch}")
+
+
+def resolve_run_base(repo: Path, integ_branch: str = "swarm/integration") -> str:
+    """Commit new task worktrees start from: HEAD or the integration tip, whichever contains the other."""
+    head = git_head(repo)
+    if not branch_exists(repo, integ_branch):
+        return head
+    integ = rev_parse(repo, f"refs/heads/{integ_branch}")
+    if is_ancestor(repo, integ, head):
+        return head
+    if is_ancestor(repo, head, integ):
+        return integ
+    raise RuntimeError(f"HEAD and {integ_branch} have diverged; run 'sw merge' to sync them")

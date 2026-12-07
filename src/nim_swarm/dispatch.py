@@ -15,7 +15,7 @@ from typing import Any
 from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, throttle_aggregate_rpm
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
-from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, prepare_worktree, remove_worktree, worktree_path_for
+from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, worktree_path_for
 from .review import call_litellm_json, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
@@ -23,12 +23,46 @@ from .tasks import load_tasks_doc, save_tasks_doc, validate_tasks_doc
 from .verify import capture_baseline, run_verify_cmds
 
 
+class DependencyMergeError(RuntimeError):
+    """A dependency branch could not be merged onto the task's starting commit."""
+
+
+def prepare_task_worktree(
+    repo: Path, task: dict[str, Any], by_id: dict[str, dict[str, Any]], run_base: str, reset: bool,
+    branch: str | None = None, wt: Path | None = None,
+) -> tuple[Path, str]:
+    """Create the task worktree at run_base plus its dependencies' commits; return (worktree, effective_base)."""
+    tid = task["id"]
+    branch = branch or f"agent/{tid.lower()}"
+    wt = wt or worktree_path_for(repo, tid.lower())
+    if not reset and wt.exists() and task.get("base_commit"):
+        return wt, str(task["base_commit"])
+    prepare_worktree(repo, wt, branch, run_base, reset=reset)
+    if not reset and task.get("base_commit"):
+        return wt, str(task["base_commit"])
+    for dep_id in task.get("depends_on") or []:
+        dep = by_id.get(dep_id) or {}
+        dep_commit = dep.get("commit_hash")
+        if not dep_commit or is_ancestor(wt, dep_commit, "HEAD"):
+            continue
+        res = run_cmd(
+            ["git", "-c", "user.name=Swarm Worker", "-c", "user.email=swarm@local", "merge", "--no-ff",
+             "-m", f"Base for {tid}: include {dep_id}", dep_commit],
+            cwd=wt, timeout=60,
+        )
+        if res.returncode != 0:
+            run_cmd(["git", "merge", "--abort"], cwd=wt, timeout=15)
+            detail = (res.stdout + res.stderr).strip().splitlines()
+            raise DependencyMergeError(f"{dep_id} ({dep_commit[:8]}): {detail[-1] if detail else 'merge failed'}")
+    return wt, git_head(wt)
+
+
 def execute_single_task(
     repo: Path,
     doc: dict[str, Any],
     task: dict[str, Any],
     lane_model: str,
-    base_commit: str,
+    run_base: str,
     port: int,
     token: str,
     worker_label: str,
@@ -42,6 +76,17 @@ def execute_single_task(
     attempt = int(task.get("attempts") or 0) + 1
     risk = str(task.get("risk") or "medium").lower()
     model_alias, escalated = choose_model_for_attempt(task, lane_model, attempt)
+    by_id = {t["id"]: t for t in doc["tasks"]}
+
+    try:
+        wt, base_commit = prepare_task_worktree(repo, task, by_id, run_base, reset=(attempt == 1))
+    except DependencyMergeError as e:
+        task["status"] = "NEEDS_HUMAN"
+        task["last_feedback"] = f"dependency merge conflict: {e}"
+        save_tasks_doc(repo, doc)
+        emit_event(repo, "DEPENDENCY_CONFLICT", task_id=tid, error=str(e))
+        print(f"[{tid}] dependency merge conflict: {e} | status=NEEDS_HUMAN", flush=True)
+        return {"task_id": tid, "final_status": task["status"]}
 
     task["attempts"] = attempt
     task["status"] = "RUNNING"
@@ -54,8 +99,6 @@ def execute_single_task(
     if escalated:
         emit_event(repo, "TASK_ESCALATED", task_id=tid, attempt=attempt, model=model_alias)
     emit_event(repo, "TASK_STARTED", task_id=tid, attempt=attempt, worker=worker_label, model=model_alias, risk=risk)
-
-    prepare_worktree(repo, wt, branch, base_commit, reset=(attempt == 1))
 
     skill_block, loaded_skills, skill_warnings = load_task_skills(repo, task, catalog)
     for w in skill_warnings:
@@ -134,7 +177,12 @@ def execute_single_task(
         emit_event(repo, "TASK_TIMEOUT", task_id=tid, attempt=attempt, model=model_alias)
     elif not scope_ok:
         task["last_feedback"] = f"REJECTED: Unauthorized files outside write_scope: {unauthorized}. Worktree reset."
-        prepare_worktree(repo, wt, branch, base_commit, reset=True)
+        task["commit_hash"] = None
+        try:
+            wt, base_commit = prepare_task_worktree(repo, task, by_id, run_base, reset=True)
+            task["base_commit"] = base_commit
+        except DependencyMergeError as e:
+            task["last_feedback"] += f" Re-preparing worktree failed: {e}"
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
         emit_event(repo, "SCOPE_REJECTED", task_id=tid, attempt=attempt, unauthorized=unauthorized)
     elif not changed_files:
@@ -259,7 +307,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
             print(f"Recovered {recovered} interrupted task(s).")
 
-        base_commit = git_head(repo)
+        base_commit = resolve_run_base(repo)
         baseline = capture_baseline(repo, doc)
         emit_event(repo, "RUN_STARTED", commit=base_commit[:8], max_workers=args.max_workers, skills_indexed=catalog["count"])
         print(f"Baseline at {base_commit[:8]} (all_passed={baseline['all_passed']}) | {catalog['count']} skills indexed.", flush=True)
@@ -346,7 +394,8 @@ def cmd_race(args: argparse.Namespace) -> int:
             print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
             return 1
         task = matches[0]
-        base_commit = git_head(repo)
+        base_commit = resolve_run_base(repo)
+        by_id = {t["id"]: t for t in doc["tasks"]}
         capture_baseline(repo, doc)
         skill_block, _, _ = load_task_skills(repo, task, catalog)
         emit_event(repo, "RACE_STARTED", task_id=task["id"])
@@ -354,7 +403,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         def run_candidate(slot: str, model_alias: str) -> dict[str, Any]:
             branch = f"race/{task['id'].lower()}-{slot.lower()}"
             wt = worktree_path_for(repo, f"race-{task['id'].lower()}-{slot.lower()}")
-            prepare_worktree(repo, wt, branch, base_commit, reset=True)
+            _, cand_base = prepare_task_worktree(repo, task, by_id, base_commit, reset=True, branch=branch, wt=wt)
             spec_excerpt = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else ""
             prompt = (
                 f"Execute task {task['id']}: {task['title']}.\n"
@@ -374,16 +423,16 @@ def cmd_race(args: argparse.Namespace) -> int:
                     env=clean_env({"LITELLM_MASTER_KEY": token}),
                 )
             elapsed = round(time.monotonic() - t0, 2)
-            changed = collect_modified_files(wt, base_commit)
+            changed = collect_modified_files(wt, cand_base)
             scope_ok, unauth = check_write_scope(changed, task["write_scope"])
             tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"]) if (scope_ok and changed) else (False, "Skipped", "")
             commit = commit_worktree_changes(wt, f"race {slot}: {task['id']} ({model_alias})") if (scope_ok and tests_ok) else None
-            diff_txt = run_cmd(["git", "diff", f"{base_commit}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
+            diff_txt = run_cmd(["git", "diff", f"{cand_base}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
             return {
                 "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),
                 "rc": proc.returncode, "elapsed": elapsed, "scope_ok": scope_ok,
                 "unauthorized": unauth, "tests_ok": tests_ok, "ci_log": ci_log,
-                "commit": commit, "diff": diff_txt,
+                "commit": commit, "diff": diff_txt, "base": cand_base,
             }
 
         print(f"Launching Blind Best-of-2 race for {task['id']} (coder vs coder-alt)...", flush=True)
@@ -403,7 +452,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             winner = passing[0]
             r_status, r_payload, _ = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
             task["branch"] = winner["branch"]
-            task["base_commit"] = base_commit
+            task["base_commit"] = winner["base"]
             task["commit_hash"] = winner["commit"]
             task["assigned_model"] = winner["model"]
             task["status"] = "APPROVED" if r_status == "APPROVE" else r_status
@@ -431,7 +480,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         loser = res_b if judged["winner"] == "A" else res_a
         remove_worktree(repo, Path(loser["wt"]))
         task["branch"] = winner["branch"]
-        task["base_commit"] = base_commit
+        task["base_commit"] = winner["base"]
         task["commit_hash"] = winner["commit"]
         task["assigned_model"] = winner["model"]
         task["status"] = "AWAITING_APPROVAL" if str(task.get("risk", "medium")).lower() == "high" else "APPROVED"

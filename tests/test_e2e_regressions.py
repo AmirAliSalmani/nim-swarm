@@ -32,7 +32,6 @@ class RegressionTest(unittest.TestCase):
         self.assertIn(res.returncode, (0, 2), res.stdout + res.stderr)
         return res
 
-    @unittest.expectedFailure
     def test_dependent_task_sees_dependency_code(self):  # C1
         write_tasks(self.repo, [
             {"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]},

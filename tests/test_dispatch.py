@@ -1,0 +1,108 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.helpers import (
+    ROOT,
+    add_task,
+    cleanup_worktrees,
+    git,
+    make_repo,
+    metrics,
+    run_swarm,
+    tasks_by_id,
+    write_tasks,
+)
+
+sys.path.insert(0, str(ROOT / "src"))
+from nim_swarm import gitops  # noqa: E402
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = make_repo(self.tmp)
+
+    def tearDown(self):
+        cleanup_worktrees(self.repo)
+        self._tmp.cleanup()
+
+    def commit_file(self, rel, content, branch=None):
+        if branch:
+            git(self.repo, "checkout", "-q", branch)
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        git(self.repo, "add", rel)
+        git(self.repo, "commit", "-qm", f"edit {rel}")
+        return git(self.repo, "rev-parse", "HEAD")
+
+
+class ResolveRunBaseTest(RepoCase):
+    def test_resolve_base_without_integration_is_head(self):
+        self.assertEqual(gitops.resolve_run_base(self.repo), git(self.repo, "rev-parse", "HEAD"))
+
+    def test_resolve_base_prefers_integration_ahead_of_head(self):
+        git(self.repo, "branch", "swarm/integration")
+        tip = self.commit_file("x.txt", "1", branch="swarm/integration")
+        git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(gitops.resolve_run_base(self.repo), tip)
+
+    def test_resolve_base_head_ahead_of_integration(self):
+        git(self.repo, "branch", "swarm/integration")
+        head = self.commit_file("y.txt", "1")
+        self.assertEqual(gitops.resolve_run_base(self.repo), head)
+
+    def test_resolve_base_diverged_raises(self):
+        git(self.repo, "branch", "swarm/integration")
+        self.commit_file("x.txt", "1", branch="swarm/integration")
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_file("y.txt", "1")
+        with self.assertRaisesRegex(RuntimeError, "diverged"):
+            gitops.resolve_run_base(self.repo)
+
+    def test_resolve_base_detached_head(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "--detach")
+        self.assertEqual(gitops.resolve_run_base(self.repo), head)
+
+    def test_branch_contains(self):
+        c = git(self.repo, "rev-parse", "HEAD")
+        later = self.commit_file("z.txt", "1")
+        self.assertTrue(gitops.branch_contains(self.repo, "main", c))
+        git(self.repo, "branch", "old", c)
+        self.assertFalse(gitops.branch_contains(self.repo, "old", later))
+
+
+class DependencyTest(RepoCase):
+    def test_dependency_conflict_marks_needs_human(self):
+        write_tasks(self.repo, [
+            {"id": "A", "title": "a", "write_scope": ["src/x.py"], "verify_cmds": ["true"]},
+            {"id": "B", "title": "b", "depends_on": ["A"], "write_scope": ["src/b.py"], "verify_cmds": ["true"]},
+        ])
+        plan = {"A": {"write": {"src/x.py": "from A\n"}}, "B": {"write": {"src/b.py": "B\n"}}}
+        res = run_swarm(self.repo, "run", "--once", "--skip-review", plan=plan)
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "APPROVED", res.stdout + res.stderr)
+        self.commit_file("src/x.py", "from main\n")
+        run_swarm(self.repo, "run", "--skip-review")
+        b = tasks_by_id(self.repo)["B"]
+        self.assertEqual(b["status"], "NEEDS_HUMAN")
+        self.assertIn("dependency merge conflict", b["last_feedback"])
+        self.assertEqual(int(b.get("attempts") or 0), 0)
+
+    def test_dependent_scope_excludes_dependency_files(self):
+        write_tasks(self.repo, [
+            {"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]},
+            {"id": "B", "title": "b", "depends_on": ["A"], "write_scope": ["src/b.py"], "verify_cmds": ["true"]},
+        ])
+        plan = {"A": {"write": {"src/a.py": "A\n"}}, "B": {"write": {"src/b.py": "B\n"}}}
+        run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        b_rows = [m for m in metrics(self.repo) if m["task_id"] == "B"]
+        self.assertEqual(b_rows[-1]["changed_files"], ["src/b.py"])
+        self.assertEqual(tasks_by_id(self.repo)["B"]["status"], "APPROVED")
+
+
+if __name__ == "__main__":
+    unittest.main()
