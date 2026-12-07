@@ -136,3 +136,21 @@ class RemoteHostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RenderingTest(unittest.TestCase):
+    HTML = Path(__file__).resolve().parent.parent / "src" / "nim_swarm" / "dashboard" / "index.html"
+
+    def test_index_has_no_inline_handlers(self):
+        self.assertFalse("onclick=" in self.HTML.read_text(), "inline onclick handlers remain")
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node not installed")
+    def test_esc_escapes_quotes(self):
+        html = self.HTML.read_text()
+        m = re.search(r"function esc\(s\)\{.*?\}\n", html)
+        self.assertIsNotNone(m)
+        js = m.group(0) + "process.stdout.write(esc(`<a href=\"x\" onclick='y'>&`));"
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=10).stdout
+        for ch in "<\"'":
+            self.assertNotIn(ch, out)
+        self.assertIn("&amp;", out)
