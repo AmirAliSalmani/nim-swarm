@@ -7,7 +7,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .common import WORKTREE_ROOT, run_cmd
+from .common import run_cmd, worktree_root
 from .scope import normalize_rel
 
 
@@ -66,11 +66,12 @@ def collect_modified_files(wt: Path, base_commit: str) -> list[str]:
 def worktree_path_for(repo: Path, suffix: str) -> Path:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", repo.name)[:24]
     h = hashlib.sha1(str(repo).encode("utf-8")).hexdigest()[:8]
-    return WORKTREE_ROOT / f"{slug}-{h}" / suffix
+    return worktree_root() / f"{slug}-{h}" / suffix
 
 
 def prepare_worktree(repo: Path, wt: Path, branch: str, base_commit: str, reset: bool = False) -> None:
     wt.parent.mkdir(parents=True, exist_ok=True)
+    run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15)
     if wt.exists():
         if reset:
             run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=30)

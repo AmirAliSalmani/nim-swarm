@@ -71,7 +71,6 @@ class RegressionTest(unittest.TestCase):
         res = run_swarm(self.repo, "validate")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-    @unittest.expectedFailure
     def test_missing_worktree_dir_recovers(self):  # H2
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["false"]}])
         plan = {"A": {"write": {"src/a.py": "A = 1\n"}}}

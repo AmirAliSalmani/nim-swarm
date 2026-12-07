@@ -37,7 +37,23 @@ DECISIONS_FILE_NAME = "DECISIONS.md"
 OPENCODE_CONFIG_NAME = "opencode.json"
 
 
-WORKTREE_ROOT = Path("/tmp/nim-swarm-wt")
+
+
+def worktree_root() -> Path:
+    """Private, persistent root for swarm worktrees ($SWARM_WORKTREE_ROOT or the XDG cache dir)."""
+    override = os.environ.get("SWARM_WORKTREE_ROOT")
+    if override:
+        root = Path(override).expanduser()
+    else:
+        cache = os.environ.get("XDG_CACHE_HOME") or str(Path(os.environ.get("HOME") or Path.home()) / ".cache")
+        root = Path(cache) / "nim-swarm" / "wt"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        root.chmod(0o700)
+    except OSError:
+        pass
+    return root
+
 
 
 STATE_LOCK = threading.Lock()

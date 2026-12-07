@@ -132,3 +132,35 @@ class VerifyScopeTest(RepoCase):
         files = git(self.repo, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "agent/a").splitlines()
         self.assertIn("src/my file.py", files)
         self.assertIn("src/ü.py", files)
+
+
+class WorktreeRootTest(unittest.TestCase):
+    def test_worktree_root_env_override(self):
+        from unittest import mock
+        from nim_swarm import common
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {"SWARM_WORKTREE_ROOT": f"{d}/wt"}):
+            self.assertEqual(common.worktree_root(), Path(f"{d}/wt"))
+            self.assertTrue(gitops.worktree_path_for(Path("/x/repo"), "a").is_relative_to(Path(f"{d}/wt")))
+
+    def test_worktree_root_default_under_cache(self):
+        from unittest import mock
+        from nim_swarm import common
+        with tempfile.TemporaryDirectory() as d:
+            env = {"HOME": d}
+            with mock.patch.dict("os.environ", env):
+                os_env = __import__("os").environ
+                os_env.pop("SWARM_WORKTREE_ROOT", None)
+                os_env.pop("XDG_CACHE_HOME", None)
+                root = common.worktree_root()
+            self.assertEqual(root, Path(d) / ".cache" / "nim-swarm" / "wt")
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
+
+class CrashRecoveryTest(RepoCase):
+    def test_crash_recovery_refunds_attempt(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"],
+                                 "status": "RUNNING", "attempts": 1}])
+        run_swarm(self.repo, "run", "--once", "--skip-review", plan={"A": {"write": {"src/a.py": "A\n"}}})
+        rows = [m for m in metrics(self.repo) if m["task_id"] == "A"]
+        self.assertEqual(rows[-1]["attempt"], 1)
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "APPROVED")

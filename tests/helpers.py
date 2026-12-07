@@ -55,6 +55,7 @@ def base_env(tmp: Path) -> dict[str, str]:
     env["SWARM_PROXY_PORT"] = "1"  # nothing listens; tests that need a reviewer override it
     env["FAKE_OC_PLAN"] = str(tmp / "oc_plan.json")
     env["PYTHONPATH"] = str(ROOT / "src")
+    env["SWARM_WORKTREE_ROOT"] = str(tmp / "wt")
     env.pop("SWARM_EXTRA_SKILLS_DIR", None)
     return env
 

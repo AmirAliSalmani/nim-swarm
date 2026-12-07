@@ -304,10 +304,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         recovered = 0
         for t in doc["tasks"]:
             if t.get("status") == "RUNNING":
-                t["status"] = "CHANGES_REQUIRED"
-                t["last_feedback"] = "Recovered from interrupted previous dispatcher run."
+                t["attempts"] = max(0, int(t.get("attempts") or 0) - 1)
+                t["status"] = "CHANGES_REQUIRED" if t["attempts"] else "READY"
+                t["last_feedback"] = "Recovered from interrupted previous dispatcher run (attempt refunded)."
                 recovered += 1
         if recovered:
+            run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15)
             save_tasks_doc(repo, doc)
             emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
             print(f"Recovered {recovered} interrupted task(s).")
