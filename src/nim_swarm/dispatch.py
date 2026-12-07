@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,21 @@ from .gitops import collect_modified_files, commit_worktree_changes, discard_wor
 from .review import call_litellm_json, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
-from .tasks import load_tasks_doc, save_tasks_doc, validate_tasks_doc
+from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
 from .verify import capture_baseline, run_verify_cmds
+
+
+@dataclass
+class RunContext:
+    repo: Path
+    port: int
+    token: str
+    catalog: dict[str, Any]
+    skip_review: bool
+    run_base: str
+
+
+LANES: list[tuple[str, str]] = [("worker-A", "coder"), ("worker-B", "coder-b")]
 
 
 class DependencyMergeError(RuntimeError):
@@ -57,18 +71,11 @@ def prepare_task_worktree(
     return wt, git_head(wt)
 
 
-def execute_single_task(
-    repo: Path,
-    doc: dict[str, Any],
-    task: dict[str, Any],
-    lane_model: str,
-    run_base: str,
-    port: int,
-    token: str,
-    worker_label: str,
-    catalog: dict[str, Any],
-    skip_review: bool = False,
-) -> dict[str, Any]:
+def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: RunContext) -> dict[str, Any]:
+    repo, port, token, catalog, skip_review, run_base = ctx.repo, ctx.port, ctx.token, ctx.catalog, ctx.skip_review, ctx.run_base
+    worker_label, lane_model = lane
+    doc = store.read()
+    task = next(t for t in doc["tasks"] if t["id"] == task_id)
     tid = task["id"]
     branch = f"agent/{tid.lower()}"
     wt = worktree_path_for(repo, tid.lower())
@@ -83,7 +90,7 @@ def execute_single_task(
     except DependencyMergeError as e:
         task["status"] = "NEEDS_HUMAN"
         task["last_feedback"] = f"dependency merge conflict: {e}"
-        save_tasks_doc(repo, doc)
+        store.update(tid, **task)
         emit_event(repo, "DEPENDENCY_CONFLICT", task_id=tid, error=str(e))
         print(f"[{tid}] dependency merge conflict: {e} | status=NEEDS_HUMAN", flush=True)
         return {"task_id": tid, "final_status": task["status"]}
@@ -94,7 +101,7 @@ def execute_single_task(
     task["base_commit"] = base_commit
     task["assigned_model"] = model_alias
     task["started_at"] = utc_now()
-    save_tasks_doc(repo, doc)
+    store.update(tid, **task)
 
     if escalated:
         emit_event(repo, "TASK_ESCALATED", task_id=tid, attempt=attempt, model=model_alias)
@@ -242,7 +249,7 @@ def execute_single_task(
                     task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
                     emit_event(repo, "REVIEW_REJECTED", task_id=tid, attempt=attempt, blocking=(review_payload or {}).get("blocking", []))
 
-    save_tasks_doc(repo, doc)
+    store.update(tid, **task)
 
     metric = {
         "timestamp": utc_now(),
@@ -301,16 +308,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
 
-        recovered = 0
-        for t in doc["tasks"]:
-            if t.get("status") == "RUNNING":
-                t["attempts"] = max(0, int(t.get("attempts") or 0) - 1)
-                t["status"] = "CHANGES_REQUIRED" if t["attempts"] else "READY"
-                t["last_feedback"] = "Recovered from interrupted previous dispatcher run (attempt refunded)."
-                recovered += 1
+        store = TaskStore(repo)
+        recovered_ids: list[str] = []
+
+        def recover(d: dict[str, Any]) -> None:
+            for t in d["tasks"]:
+                if t.get("status") == "RUNNING":
+                    t["attempts"] = max(0, int(t.get("attempts") or 0) - 1)
+                    t["status"] = "CHANGES_REQUIRED" if t["attempts"] else "READY"
+                    t["last_feedback"] = "Recovered from interrupted previous dispatcher run (attempt refunded)."
+                    recovered_ids.append(t["id"])
+
+        doc = store.update_doc(recover)
+        recovered = len(recovered_ids)
         if recovered:
             run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15)
-            save_tasks_doc(repo, doc)
             emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
             print(f"Recovered {recovered} interrupted task(s).")
 
@@ -321,7 +333,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"Baseline at {base_commit[:8]} (all_passed={baseline['all_passed']}) | {catalog['count']} skills indexed.", flush=True)
 
         max_workers = max(1, min(2, int(args.max_workers)))
-        worker_models = ["coder", "coder-b"]
+        ctx = RunContext(repo=repo, port=port, token=token, catalog=catalog, skip_review=args.skip_review, run_base=base_commit)
 
         while True:
             # Respect Pause control between waves
@@ -332,7 +344,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     announced_pause = True
                 time.sleep(2)
 
-            doc = load_tasks_doc(repo)
+            doc = store.read()
             by_id = {t["id"]: t for t in doc["tasks"]}
             runnable = []
             for t in doc["tasks"]:
@@ -340,8 +352,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if st not in ("READY", "CHANGES_REQUIRED"):
                     continue
                 if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
-                    t["status"] = "NEEDS_HUMAN"
-                    save_tasks_doc(repo, doc)
+                    store.update(t["id"], status="NEEDS_HUMAN")
                     continue
                 deps = t.get("depends_on") or []
                 if all(by_id[d].get("status") in ("APPROVED", "INTEGRATED") for d in deps):
@@ -354,17 +365,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"\nDispatching wave ({len(batch)} parallel task(s)): {[t['id'] for t in batch]}", flush=True)
 
             if len(batch) == 1:
-                t = batch[0]
-                execute_single_task(repo, doc, t, worker_models[0], base_commit, port, token, "worker-A", catalog, skip_review=args.skip_review)
+                execute_single_task(store, batch[0]["id"], LANES[0], ctx)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                    futs = []
-                    for idx, t in enumerate(batch):
-                        lane_model = worker_models[idx % len(worker_models)]
-                        label = f"worker-{'A' if idx == 0 else 'B'}"
-                        futs.append(
-                            pool.submit(execute_single_task, repo, doc, t, lane_model, base_commit, port, token, label, catalog, args.skip_review)
-                        )
+                    futs = [pool.submit(execute_single_task, store, t["id"], LANES[idx % len(LANES)], ctx)
+                            for idx, t in enumerate(batch)]
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()
 
@@ -372,7 +377,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 break
 
         cmd_status(args)
-        unfinished = [t["id"] for t in doc["tasks"] if t.get("status") not in ("APPROVED", "INTEGRATED")]
+        unfinished = [t["id"] for t in store.read()["tasks"] if t.get("status") not in ("APPROVED", "INTEGRATED")]
         emit_event(repo, "RUN_FINISHED", unfinished=unfinished)
         return 0 if not unfinished else 2
     finally:
@@ -390,7 +395,8 @@ def cmd_race(args: argparse.Namespace) -> int:
     try:
         catalog = scan_skills()
         save_skills_catalog(repo, catalog)
-        doc = load_tasks_doc(repo)
+        store = TaskStore(repo)
+        doc = store.read()
         errs = validate_tasks_doc(doc, catalog)
         if errs:
             for e in errs:
@@ -460,7 +466,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         if not passing:
             task["status"] = "NEEDS_HUMAN"
             task["last_feedback"] = "Blind Best-of-2: Neither candidate passed write-scope + tests."
-            save_tasks_doc(repo, doc)
+            store.update(task["id"], **task)
             return 2
 
         if len(passing) == 1:
@@ -472,7 +478,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             task["assigned_model"] = winner["model"]
             task["status"] = "APPROVED" if r_status == "APPROVE" else r_status
             task["review"] = r_payload
-            save_tasks_doc(repo, doc)
+            store.update(task["id"], **task)
             return 0 if task["status"] == "APPROVED" else 2
 
         sys_p = (
@@ -488,7 +494,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         if not ok or not judged or judged.get("winner") not in ("A", "B"):
             task["status"] = "NEEDS_REVIEW"
             task["last_feedback"] = f"Blind judge unavailable: {judged or meta.get('error')}"
-            save_tasks_doc(repo, doc)
+            store.update(task["id"], **task)
             return 2
 
         winner = res_a if judged["winner"] == "A" else res_b
@@ -500,7 +506,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         task["assigned_model"] = winner["model"]
         task["status"] = "AWAITING_APPROVAL" if str(task.get("risk", "medium")).lower() == "high" else "APPROVED"
         task["review"] = judged
-        save_tasks_doc(repo, doc)
+        store.update(task["id"], **task)
         emit_event(repo, "RACE_COMPLETED", task_id=task["id"], winner=winner["slot"], model=winner["model"])
         print(f"Blind judge picked Candidate {winner['slot']} ({winner['model']}): {judged.get('rationale','')[:160]}")
         return 0

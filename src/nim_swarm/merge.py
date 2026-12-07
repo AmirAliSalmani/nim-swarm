@@ -18,7 +18,7 @@ from .gitops import (
     task_has_live_commit,
     worktree_path_for,
 )
-from .tasks import load_tasks_doc, save_tasks_doc
+from .tasks import TaskStore
 from .verify import run_verify_cmds
 
 
@@ -35,7 +35,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     repo = git_root()
     lock = acquire_repo_lock(repo)
     try:
-        doc = load_tasks_doc(repo)
+        store = TaskStore(repo)
+        doc = store.read()
         if doc.get("spec_status") == "DEGRADED" and not args.allow_degraded:
             print("BLOCKED: spec_status is DEGRADED. Re-run with --allow-degraded after manual spec review.")
             return 1
@@ -78,9 +79,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     run_cmd(["git", "merge", "--abort"], cwd=integ_wt, timeout=15)
                     run_cmd(["git", "reset", "--hard", pre_tip], cwd=integ_wt, timeout=30)
                     first = ((res.stdout + "\n" + res.stderr).strip().splitlines() or ["merge failed"])[0]
-                    t["status"] = "NEEDS_HUMAN"
-                    t["last_feedback"] = f"merge conflict on {integ_branch}: {first}"
-                    save_tasks_doc(repo, doc)
+                    store.update(t["id"], status="NEEDS_HUMAN", last_feedback=f"merge conflict on {integ_branch}: {first}")
                     emit_event(repo, "MERGE_CONFLICT", task_id=t["id"], branch=br)
                     print(f"MERGE CONFLICT on {t['id']} ({br}): {first}")
                     print(f"Rolled back {integ_branch} to {pre_tip[:8]}; not integrated: {merged_ids + [t['id']]}")
@@ -104,10 +103,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
             remove_worktree(repo, integ_wt)
 
         for t in to_merge:
-            t["status"] = "INTEGRATED"
-            t["integrated_commit"] = integ_head
+            store.update(t["id"], status="INTEGRATED", integrated_commit=integ_head)
             remove_worktree(repo, worktree_path_for(repo, t["id"].lower()))
-        save_tasks_doc(repo, doc)
+        doc = store.read()
         emit_event(repo, "MERGE_COMPLETED", tasks=merged_ids, branch=integ_branch, commit=integ_head[:8])
 
         remaining = [t["id"] for t in doc["tasks"] if t.get("status") != "INTEGRATED"]

@@ -13,7 +13,7 @@ from .agents import parse_opencode_jsonl
 from .common import DECISIONS_FILE_NAME, HS_PROTO, H_PROTO, OPENCODE_CONFIG_NAME, SPEC_FILE_NAME, SWARM_DIR_NAME, TASKS_FILE_NAME, atomic_write_text, atomic_write_yaml, check_proxy_health, emit_event, read_control, set_paused, utc_now
 from .gitops import git_current_branch, git_root, task_has_live_commit
 from .skills import save_skills_catalog, scan_skills
-from .tasks import load_tasks_doc, save_tasks_doc, validate_tasks_doc
+from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
 
 
 def write_vscode_tasks(repo: Path, force: bool = False) -> None:
@@ -208,9 +208,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if not task_has_live_commit(repo, t):
         print(f"ERROR: Task {t['id']} has no verified commit on {t.get('branch') or '(no branch)'}; re-run it with 'sw retry {t['id']}'.", file=sys.stderr)
         return 1
-    t["status"] = "APPROVED"
-    t["human_approved_at"] = utc_now()
-    save_tasks_doc(repo, doc)
+    t = TaskStore(repo).update(t["id"], status="APPROVED", human_approved_at=utc_now())
     emit_event(repo, "TASK_APPROVED_BY_HUMAN", task_id=t["id"], commit=t["commit_hash"][:8])
     print(f"Approved {t['id']} ({t['commit_hash'][:8]}). Run 'sw merge' when ready.")
     return 0
@@ -224,11 +222,10 @@ def cmd_retry(args: argparse.Namespace) -> int:
         print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
         return 1
     t = matches[0]
-    t["status"] = "CHANGES_REQUIRED" if int(t.get("attempts") or 0) > 0 else "READY"
-    t["last_fail_sig"] = ""
+    fields = {"status": "CHANGES_REQUIRED" if int(t.get("attempts") or 0) > 0 else "READY", "last_fail_sig": ""}
     if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
-        t["max_attempts"] = int(t.get("attempts") or 0) + 1
-    save_tasks_doc(repo, doc)
+        fields["max_attempts"] = int(t.get("attempts") or 0) + 1
+    t = TaskStore(repo).update(t["id"], **fields)
     emit_event(repo, "TASK_RETRY_QUEUED", task_id=t["id"], max_attempts=t["max_attempts"])
     print(f"Re-queued {t['id']} (status={t['status']}, max_attempts={t['max_attempts']}).")
     return 0

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import fcntl
 import re
+import threading
+from collections.abc import Callable
 import yaml
 from pathlib import Path
 from typing import Any
 
-from .common import STATE_LOCK, TASKS_FILE_NAME, VALID_RISKS, VALID_STATUSES, atomic_write_yaml
+from .common import STATE_LOCK, SWARM_DIR_NAME, TASKS_FILE_NAME, VALID_RISKS, VALID_STATUSES, atomic_write_yaml
 from .scope import scopes_overlap
 
 
@@ -111,3 +116,59 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
             if ov:
                 errors.append(f"Parallel write_scope collision between {a} and {b}: {ov}.")
     return errors
+
+
+class TaskStore:
+    """The single read-modify-write path for tasks.yaml.
+
+    Every write takes a process-wide RLock plus an exclusive flock on .swarm/state.lock,
+    reloads tasks.yaml from disk, applies the change, and saves atomically, so concurrent
+    worker threads and other `sw` processes never overwrite each other's updates.
+    """
+
+    _thread_lock = threading.RLock()
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self.lock_path = repo / SWARM_DIR_NAME / "state.lock"
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with TaskStore._thread_lock:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.lock_path, "a", encoding="utf-8") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+    def read(self) -> dict[str, Any]:
+        return copy.deepcopy(load_tasks_doc(self.repo))
+
+    def get(self, tid: str) -> dict[str, Any]:
+        for t in self.read()["tasks"]:
+            if t.get("id") == tid:
+                return t
+        raise KeyError(f"Task '{tid}' not found.")
+
+    def update_doc(self, fn: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+        with self._locked():
+            doc = load_tasks_doc(self.repo)
+            fn(doc)
+            atomic_write_yaml(self.repo / TASKS_FILE_NAME, doc)
+            return copy.deepcopy(doc)
+
+    def update(self, tid: str, **fields: Any) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+
+        def apply(doc: dict[str, Any]) -> None:
+            for t in doc["tasks"]:
+                if t.get("id") == tid:
+                    t.update(copy.deepcopy(fields))
+                    found.update(copy.deepcopy(t))
+                    return
+            raise KeyError(f"Task '{tid}' not found.")
+
+        self.update_doc(apply)
+        return found
