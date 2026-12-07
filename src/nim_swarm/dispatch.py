@@ -15,7 +15,7 @@ from typing import Any
 from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, throttle_aggregate_rpm
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
-from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
+from .gitops import collect_modified_files, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
 from .review import call_litellm_json, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
@@ -206,7 +206,12 @@ def execute_single_task(
             emit_event(repo, "TESTS_PASSED", task_id=tid, attempt=attempt)
             skill_tags = ",".join(s["name"] for s in loaded_skills) or "none"
             commit_msg = f"{tid}: {task['title']} (attempt {attempt}, model={model_alias}, skills={skill_tags})"
-            commit_hash = commit_worktree_changes(wt, commit_msg)
+            final_changes = collect_modified_files(wt, base_commit)
+            _, out_of_scope = check_write_scope(final_changes, task["write_scope"])
+            commit_hash = commit_worktree_changes(wt, commit_msg, [f for f in final_changes if f not in out_of_scope])
+            discarded = discard_worktree_changes(wt)
+            if discarded:
+                emit_event(repo, "VERIFY_ARTIFACTS_DISCARDED", task_id=tid, paths=discarded)
             task["commit_hash"] = commit_hash
             task["last_fail_sig"] = ""
             emit_event(repo, "COMMIT_CREATED", task_id=tid, commit=commit_hash[:8], model=model_alias)
@@ -428,7 +433,13 @@ def cmd_race(args: argparse.Namespace) -> int:
             changed = collect_modified_files(wt, cand_base)
             scope_ok, unauth = check_write_scope(changed, task["write_scope"])
             tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"]) if (scope_ok and changed) else (False, "Skipped", "")
-            commit = commit_worktree_changes(wt, f"race {slot}: {task['id']} ({model_alias})") if (scope_ok and tests_ok) else None
+            commit = None
+            if scope_ok and tests_ok:
+                final_changes = collect_modified_files(wt, cand_base)
+                _, out_of_scope = check_write_scope(final_changes, task["write_scope"])
+                commit = commit_worktree_changes(wt, f"race {slot}: {task['id']} ({model_alias})",
+                                                 [f for f in final_changes if f not in out_of_scope])
+                discard_worktree_changes(wt)
             diff_txt = run_cmd(["git", "diff", f"{cand_base}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
             return {
                 "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),

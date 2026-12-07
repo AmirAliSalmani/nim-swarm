@@ -106,3 +106,29 @@ class DependencyTest(RepoCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerifyScopeTest(RepoCase):
+    def test_out_of_scope_tracked_file_modified_by_verify_is_discarded(self):
+        self.commit_file("README", "original\n")
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"],
+                                 "verify_cmds": ["echo changed > README"]}])
+        run_swarm(self.repo, "run", "--skip-review", plan={"A": {"write": {"src/a.py": "A\n"}}})
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "APPROVED")
+        changed = git(self.repo, "diff", "--name-only", "main", "agent/a").split()
+        self.assertEqual(changed, ["src/a.py"])
+        from tests.helpers import worktree_paths, events
+        wt = [p for p in worktree_paths(self.repo) if p.name == "a"][0]
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        disc = [e for e in events(self.repo) if e["event"] == "VERIFY_ARTIFACTS_DISCARDED"]
+        self.assertEqual(disc[-1]["paths"], ["README"])
+
+    def test_paths_with_spaces_and_unicode(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/my file.py", "src/ü.py"],
+                                 "verify_cmds": ["true"]}])
+        plan = {"A": {"write": {"src/my file.py": "x\n", "src/ü.py": "y\n"}}}
+        run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "APPROVED")
+        files = git(self.repo, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "agent/a").splitlines()
+        self.assertIn("src/my file.py", files)
+        self.assertIn("src/ü.py", files)

@@ -54,7 +54,6 @@ class RegressionTest(unittest.TestCase):
         self.assertIn("src/a.py", files)
         self.assertIn("src/c.py", files)
 
-    @unittest.expectedFailure
     def test_verify_artifacts_not_committed(self):  # C3
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"],
                                  "verify_cmds": ["mkdir -p build && echo x > build/out.txt"]}])

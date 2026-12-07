@@ -98,10 +98,12 @@ def remove_worktree(repo: Path, wt: Path) -> None:
     run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15)
 
 
-def commit_worktree_changes(wt: Path, message: str) -> str:
-    run_cmd(["git", "add", "-A"], cwd=wt, timeout=20)
+def commit_worktree_changes(wt: Path, message: str, paths: list[str]) -> str:
+    """Stage exactly `paths` (literal pathspecs, deletions included) and commit them; return HEAD."""
+    for rel in paths:
+        run_cmd(["git", "add", "-A", "--", f":(literal){rel}"], cwd=wt, timeout=20)
     diff_cached = run_cmd(["git", "diff", "--cached", "--quiet"], cwd=wt, timeout=20)
-    if diff_cached.returncode != 0:
+    if paths and diff_cached.returncode != 0:
         res = run_cmd(
             ["git", "-c", "user.name=Swarm Worker", "-c", "user.email=swarm@local", "commit", "-m", message],
             cwd=wt,
@@ -185,3 +187,23 @@ def sync_integration(repo: Path, integ_branch: str = "swarm/integration") -> Non
         sync_integration_into(repo, wt)
     finally:
         remove_worktree(repo, wt)
+
+
+def discard_worktree_changes(wt: Path) -> list[str]:
+    """Drop every uncommitted change (tracked edits and untracked files, ignored files kept); return the paths."""
+    st = run_cmd(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=wt, timeout=30)
+    paths: list[str] = []
+    tokens = st.stdout.split("\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok:
+            paths.append(normalize_rel(tok[3:]))
+            if tok[0] in ("R", "C"):
+                i += 1
+        i += 1
+    if paths:
+        run_cmd(["git", "reset", "-q"], cwd=wt, timeout=30)
+        run_cmd(["git", "checkout", "--", "."], cwd=wt, timeout=30)
+        run_cmd(["git", "clean", "-fdq"], cwd=wt, timeout=30)
+    return sorted(set(paths))
