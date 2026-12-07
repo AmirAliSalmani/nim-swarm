@@ -5,7 +5,10 @@ from __future__ import annotations
 import http.server
 import urllib.parse
 import argparse
+import hmac
 import json
+import secrets
+import traceback
 import os
 import subprocess
 import sys
@@ -19,6 +22,21 @@ from ..gitops import git_current_branch, git_head, git_root
 from ..tasks import load_tasks_doc
 
 DASHBOARD_HTML_PATH = Path(__file__).with_name("index.html")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+
+
+def check_request(headers: Any, method: str, path: str, token: str, allowed_hosts: set[str]) -> int | None:
+    """Return an HTTP error status for a request the dashboard must refuse, else None."""
+    if (headers.get("Host") or "") not in allowed_hosts:
+        return 403
+    if path.startswith("/api/"):
+        if not hmac.compare_digest((headers.get("X-Swarm-Token") or "").encode(), token.encode()):
+            return 403
+        if method == "POST":
+            ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return 415
+    return None
 
 
 def compute_effectiveness(metrics: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -64,6 +82,15 @@ def cmd_ui(args: argparse.Namespace) -> int:
     proxy_port = int(os.environ.get("SWARM_PROXY_PORT", "4000"))
     host = args.host
     ui_port = int(args.port)
+    if host not in LOOPBACK_HOSTS and not getattr(args, "allow_remote", False):
+        print(f"Refusing to bind the Control Center to {host}: it can start agents and approve work. "
+              "Pass --allow-remote if you really want that.", file=sys.stderr)
+        return 2
+    token = secrets.token_urlsafe(32)
+    allowed_hosts = {f"127.0.0.1:{ui_port}", f"localhost:{ui_port}"}
+    if host not in LOOPBACK_HOSTS:
+        allowed_hosts.add(f"{host}:{ui_port}")
+    ui_log = repo / SWARM_DIR_NAME / "ui.log"
     swarm_cmd = [sys.executable, "-m", "nim_swarm"]
 
     job_lock = threading.Lock()
@@ -108,10 +135,33 @@ def cmd_ui(args: argparse.Namespace) -> int:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _guarded(self, method: str, fn) -> None:
+            path = urllib.parse.urlparse(self.path).path
+            err = check_request(self.headers, method, path, token, allowed_hosts)
+            if err is not None:
+                self.send_json(err, {"error": {403: "forbidden", 415: "Content-Type must be application/json"}[err]})
+                return
+            try:
+                fn()
+            except Exception as e:  # never drop the connection silently
+                ui_log.parent.mkdir(parents=True, exist_ok=True)
+                with open(ui_log, "a", encoding="utf-8") as f:
+                    f.write(f"--- {method} {self.path}\n{traceback.format_exc()}\n")
+                try:
+                    self.send_json(500, {"error": f"{type(e).__name__}: {e}"})
+                except Exception:
+                    pass
+
         def do_GET(self):
+            self._guarded("GET", self._get)
+
+        def do_POST(self):
+            self._guarded("POST", self._post)
+
+        def _get(self):
             parsed_url = urllib.parse.urlparse(self.path)
             if parsed_url.path == "/":
-                raw = DASHBOARD_HTML_PATH.read_text(encoding="utf-8").encode("utf-8")
+                raw = DASHBOARD_HTML_PATH.read_text(encoding="utf-8").replace("{{SWARM_TOKEN}}", token).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -145,6 +195,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
 
             if parsed_url.path == "/api/state":
                 tasks, workers = [], []
+                state_error = None
                 if (repo / TASKS_FILE_NAME).exists():
                     try:
                         doc = load_tasks_doc(repo)
@@ -161,8 +212,9 @@ def cmd_ui(args: argparse.Namespace) -> int:
                                     "input_tokens": parsed["input_tokens"], "output_tokens": parsed["output_tokens"],
                                     "events": parsed["events"],
                                 })
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        tasks, workers = [], []
+                        state_error = f"tasks.yaml: {type(e).__name__}: {e}"
 
                 metrics = []
                 mp = repo / SWARM_DIR_NAME / "metrics.jsonl"
@@ -218,21 +270,29 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     "skills_list": skills_list,
                     "skill_stats": skill_stats,
                     "model_stats": model_stats,
+                    "error": state_error,
                 })
                 return
 
             self.send_response(404)
             self.end_headers()
 
-        def do_POST(self):
-            if self.path != "/api/action":
-                self.send_response(404)
-                self.end_headers()
+        def _post(self):
+            if urllib.parse.urlparse(self.path).path != "/api/action":
+                self.send_json(404, {"error": "not found"})
                 return
-            ln = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
-            action = body.get("action", "")
-            tid = body.get("task_id", "")
+            try:
+                ln = int(self.headers.get("Content-Length", "0"))
+                if ln < 0 or ln > 65536:
+                    raise ValueError("bad Content-Length")
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+            except (ValueError, UnicodeDecodeError) as e:
+                self.send_json(400, {"error": f"invalid request body: {e}"})
+                return
+            action = str(body.get("action", ""))
+            tid = str(body.get("task_id", ""))
 
             if action == "run":
                 self.send_json(200, {"output": start_bg_job("sw run --max-workers 2", [*swarm_cmd, "run", "--max-workers", "2"])})
@@ -240,7 +300,9 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 self.send_json(200, {"output": start_bg_job(f"sw race {tid}", [*swarm_cmd, "race", tid])})
             elif action == "merge":
                 self.send_json(200, {"output": start_bg_job("sw merge", [*swarm_cmd, "merge"])})
-            elif action in ("validate", "skills", "pause", "resume", "pair"):
+            elif action == "pair":
+                self.send_json(200, {"output": start_bg_job("opencode pair", ["opencode", "pair"])})
+            elif action in ("validate", "skills", "pause", "resume"):
                 res = run_cmd([*swarm_cmd, action], cwd=repo, timeout=30)
                 self.send_json(200, {"output": (res.stdout + res.stderr).strip()})
             elif action in ("approve", "retry") and tid:

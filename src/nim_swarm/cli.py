@@ -292,6 +292,7 @@ def main() -> int:
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=4099)
     p_ui.add_argument("--no-open", action="store_true")
+    p_ui.add_argument("--allow-remote", action="store_true", help="allow binding to a non-loopback host")
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--max-workers", type=int, default=2)
