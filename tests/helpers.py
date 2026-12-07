@@ -215,3 +215,21 @@ def start_fake_litellm(tmp: Path, contents: list[str]) -> FakeLLM:
         time.sleep(0.05)
     proc.kill()
     raise RuntimeError("fake LiteLLM did not start")
+
+
+def update_doc(repo: Path, commit: bool = True, **fields: Any) -> None:
+    doc = yaml.safe_load((repo / "tasks.yaml").read_text(encoding="utf-8"))
+    doc.update(fields)
+    (repo / "tasks.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    if commit:
+        git(repo, "add", "tasks.yaml")
+        git(repo, "commit", "-qm", "update doc")
+
+
+def commit_file(repo: Path, rel: str, content: str) -> str:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    git(repo, "add", rel)
+    git(repo, "commit", "-qm", f"edit {rel}")
+    return git(repo, "rev-parse", "HEAD")

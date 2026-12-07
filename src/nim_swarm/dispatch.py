@@ -15,7 +15,7 @@ from typing import Any
 from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, throttle_aggregate_rpm
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
-from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, worktree_path_for
+from .gitops import collect_modified_files, commit_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
 from .review import call_litellm_json, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
@@ -307,6 +307,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             emit_event(repo, "CRASH_RECOVERED", tasks=recovered)
             print(f"Recovered {recovered} interrupted task(s).")
 
+        sync_integration(repo)
         base_commit = resolve_run_base(repo)
         baseline = capture_baseline(repo, doc)
         emit_event(repo, "RUN_STARTED", commit=base_commit[:8], max_workers=args.max_workers, skills_indexed=catalog["count"])
@@ -394,6 +395,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
             return 1
         task = matches[0]
+        sync_integration(repo)
         base_commit = resolve_run_base(repo)
         by_id = {t["id"]: t for t in doc["tasks"]}
         capture_baseline(repo, doc)

@@ -304,6 +304,7 @@ def main() -> int:
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("--target-branch", default="swarm/integration")
     p_merge.add_argument("--allow-degraded", action="store_true")
+    p_merge.add_argument("--rebuild", action="store_true", help="recreate the integration branch from HEAD and re-merge all approved and integrated tasks")
 
     args = parser.parse_args()
     from .dashboard.server import cmd_ui

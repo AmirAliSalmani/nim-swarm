@@ -42,7 +42,6 @@ class RegressionTest(unittest.TestCase):
         self.run_ok("run", "--skip-review", plan=plan)
         self.assertEqual(git(self.repo, "show", "agent/b:src/b.py"), "a_present=yes")
 
-    @unittest.expectedFailure
     def test_second_merge_keeps_first(self):  # C2
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]}])
         plan = {"A": {"write": {"src/a.py": "A = 1\n"}}, "C": {"write": {"src/c.py": "C = 1\n"}}}

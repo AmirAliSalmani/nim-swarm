@@ -1,13 +1,33 @@
-"""nim_swarm.merge."""
+"""nim_swarm.merge — integrate approved task branches into the persistent integration branch."""
 
 from __future__ import annotations
 
 import argparse
+from typing import Any
 
 from .common import acquire_repo_lock, emit_event, run_cmd
-from .gitops import git_head, git_root, prepare_worktree, remove_worktree, worktree_path_for
+from .gitops import (
+    INTEGRATION_IDENTITY,
+    branch_exists,
+    git_head,
+    git_root,
+    open_integration_worktree,
+    prepare_worktree,
+    remove_worktree,
+    sync_integration_into,
+    worktree_path_for,
+)
 from .tasks import load_tasks_doc, save_tasks_doc
 from .verify import run_verify_cmds
+
+
+def _verify_commands(doc: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str]:
+    cmds: list[str] = []
+    for c in [*(doc.get("baseline_cmds") or []), *[c for t in tasks for c in (t.get("verify_cmds") or [])],
+              *(doc.get("final_verify_cmds") or [])]:
+        if c not in cmds:
+            cmds.append(c)
+    return cmds
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -21,53 +41,61 @@ def cmd_merge(args: argparse.Namespace) -> int:
         awaiting = [t["id"] for t in doc["tasks"] if t.get("status") == "AWAITING_APPROVAL"]
         if awaiting:
             print(f"NOTE: High-risk task(s) awaiting human approval (not merged): {awaiting}. Use 'sw approve <ID>' first.")
-        approved = [t for t in doc["tasks"] if t.get("status") == "APPROVED" and t.get("branch")]
-        if not approved:
+
+        integ_branch = args.target_branch
+        rebuild = bool(getattr(args, "rebuild", False))
+        wanted = ("APPROVED", "INTEGRATED") if rebuild else ("APPROVED",)
+        to_merge = [t for t in doc["tasks"] if t.get("status") in wanted and t.get("branch")]
+        if not to_merge and not branch_exists(repo, integ_branch):
             print("No APPROVED tasks ready to merge.")
             return 0
 
-        integ_branch = args.target_branch
-        base_commit = git_head(repo)
-        integ_wt = worktree_path_for(repo, "integration")
-        prepare_worktree(repo, integ_wt, integ_branch, base_commit, reset=True)
+        if rebuild:
+            integ_wt = worktree_path_for(repo, "integration")
+            prepare_worktree(repo, integ_wt, integ_branch, git_head(repo), reset=True)
+        else:
+            integ_wt = open_integration_worktree(repo, integ_branch)
+        try:
+            sync_integration_into(repo, integ_wt)
+            pre_tip = git_head(integ_wt)
 
-        merged_ids = []
-        for t in approved:
-            br = t["branch"]
-            res = run_cmd(
-                ["git", "-c", "user.name=Swarm Integrator", "-c", "user.email=swarm@local", "merge", "--no-ff", br, "-m", f"Integrate {t['id']}: {t['title']}"],
-                cwd=integ_wt, timeout=30,
-            )
-            if res.returncode != 0:
-                run_cmd(["git", "merge", "--abort"], cwd=integ_wt, timeout=15)
-                print(f"MERGE CONFLICT on {t['id']} ({br}): {res.stderr.strip()}")
-                emit_event(repo, "MERGE_CONFLICT", task_id=t["id"], branch=br)
-                remove_worktree(repo, integ_wt)
+            merged_ids: list[str] = []
+            for t in to_merge:
+                br = t["branch"]
+                res = run_cmd(
+                    ["git", *INTEGRATION_IDENTITY, "merge", "--no-ff", br, "-m", f"Integrate {t['id']}: {t['title']}"],
+                    cwd=integ_wt, timeout=60,
+                )
+                if res.returncode != 0:
+                    run_cmd(["git", "merge", "--abort"], cwd=integ_wt, timeout=15)
+                    run_cmd(["git", "reset", "--hard", pre_tip], cwd=integ_wt, timeout=30)
+                    first = ((res.stdout + "\n" + res.stderr).strip().splitlines() or ["merge failed"])[0]
+                    t["status"] = "NEEDS_HUMAN"
+                    t["last_feedback"] = f"merge conflict on {integ_branch}: {first}"
+                    save_tasks_doc(repo, doc)
+                    emit_event(repo, "MERGE_CONFLICT", task_id=t["id"], branch=br)
+                    print(f"MERGE CONFLICT on {t['id']} ({br}): {first}")
+                    print(f"Rolled back {integ_branch} to {pre_tip[:8]}; not integrated: {merged_ids + [t['id']]}")
+                    return 1
+                merged_ids.append(t["id"])
+
+            if not merged_ids:
+                print(f"No APPROVED tasks ready to merge; {integ_branch} is in sync with HEAD at {pre_tip[:8]}.")
+                return 0
+
+            all_cmds = _verify_commands(doc, to_merge)
+            ok, ci_log, _ = run_verify_cmds(integ_wt, all_cmds, timeout=240)
+            if not ok:
+                run_cmd(["git", "reset", "--hard", pre_tip], cwd=integ_wt, timeout=30)
+                print("INTEGRATION / FINAL ACCEPTANCE FAILED (rolled back):\n" + ci_log[-2000:])
+                emit_event(repo, "FINAL_ACCEPTANCE_FAILED", tasks=merged_ids)
                 return 1
-            merged_ids.append(t["id"])
 
-        all_cmds: list[str] = []
-        for c in (doc.get("baseline_cmds") or []):
-            if c not in all_cmds:
-                all_cmds.append(c)
-        for t in approved:
-            for c in t.get("verify_cmds") or []:
-                if c not in all_cmds:
-                    all_cmds.append(c)
-        for c in (doc.get("final_verify_cmds") or []):
-            if c not in all_cmds:
-                all_cmds.append(c)
-
-        ok, ci_log, _ = run_verify_cmds(integ_wt, all_cmds, timeout=240)
-        if not ok:
-            print("INTEGRATION / FINAL ACCEPTANCE FAILED:\n" + ci_log[-2000:])
-            emit_event(repo, "FINAL_ACCEPTANCE_FAILED", tasks=merged_ids)
+            integ_head = git_head(integ_wt)
+        finally:
             remove_worktree(repo, integ_wt)
-            return 1
 
-        integ_head = git_head(integ_wt)
-        remove_worktree(repo, integ_wt)
-        for t in approved:
+        for t in to_merge:
             t["status"] = "INTEGRATED"
             t["integrated_commit"] = integ_head
             remove_worktree(repo, worktree_path_for(repo, t["id"].lower()))

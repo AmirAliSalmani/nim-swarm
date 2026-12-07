@@ -142,3 +142,46 @@ def resolve_run_base(repo: Path, integ_branch: str = "swarm/integration") -> str
     if is_ancestor(repo, head, integ):
         return integ
     raise RuntimeError(f"HEAD and {integ_branch} have diverged; run 'sw merge' to sync them")
+
+
+INTEGRATION_IDENTITY = ["-c", "user.name=Swarm Integrator", "-c", "user.email=swarm@local"]
+
+
+def open_integration_worktree(repo: Path, integ_branch: str = "swarm/integration") -> Path:
+    """Check out the (persistent) integration branch in its worktree, creating it at HEAD if missing."""
+    wt = worktree_path_for(repo, "integration")
+    if wt.exists():
+        remove_worktree(repo, wt)
+    if branch_exists(repo, integ_branch):
+        prepare_worktree(repo, wt, integ_branch, git_head(repo), reset=False)
+    else:
+        prepare_worktree(repo, wt, integ_branch, git_head(repo), reset=True)
+    return wt
+
+
+def sync_integration_into(repo: Path, wt: Path) -> None:
+    """Merge the user's HEAD into the integration worktree unless it is already contained."""
+    head = git_head(repo)
+    if is_ancestor(wt, head, "HEAD"):
+        return
+    res = run_cmd(["git", *INTEGRATION_IDENTITY, "merge", "--no-edit", head], cwd=wt, timeout=60)
+    if res.returncode != 0:
+        run_cmd(["git", "merge", "--abort"], cwd=wt, timeout=15)
+        raise RuntimeError(
+            f"Syncing swarm/integration with HEAD ({head[:8]}) conflicts; resolve manually with "
+            f"'git checkout swarm/integration && git merge {head[:8]}'"
+        )
+
+
+def sync_integration(repo: Path, integ_branch: str = "swarm/integration") -> None:
+    """Make the integration branch (if any) contain HEAD, so new runs see both."""
+    if not branch_exists(repo, integ_branch):
+        return
+    integ = rev_parse(repo, f"refs/heads/{integ_branch}")
+    if is_ancestor(repo, git_head(repo), integ):
+        return
+    wt = open_integration_worktree(repo, integ_branch)
+    try:
+        sync_integration_into(repo, wt)
+    finally:
+        remove_worktree(repo, wt)
