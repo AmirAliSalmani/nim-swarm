@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import yaml
 from pathlib import Path
 from typing import Any
 
 from .common import STATE_LOCK, TASKS_FILE_NAME, VALID_RISKS, VALID_STATUSES, atomic_write_yaml
 from .scope import scopes_overlap
+
+
+TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def load_tasks_doc(repo: Path) -> dict[str, Any]:
@@ -30,18 +34,23 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
     tasks = doc.get("tasks") or []
     by_id: dict[str, dict[str, Any]] = {}
     known_skills = set((catalog or {}).get("skills", {}).keys())
+    lower_ids: dict[str, str] = {}
 
     for idx, t in enumerate(tasks):
         if not isinstance(t, dict):
             errors.append(f"Task #{idx} is not a mapping.")
             continue
         tid = t.get("id")
-        if not tid or not isinstance(tid, str):
-            errors.append(f"Task #{idx} missing string 'id'.")
+        if not isinstance(tid, str) or not TASK_ID_RE.fullmatch(tid):
+            errors.append(f"Task #{idx}: invalid id {tid!r} (use 1-64 chars of A-Z a-z 0-9 . _ -, starting with a letter or digit).")
             continue
         if tid in by_id:
             errors.append(f"Duplicate task id: {tid}")
             continue
+        if tid.lower() in lower_ids:
+            errors.append(f"{tid}: case-insensitive duplicate of {lower_ids[tid.lower()]} (both map to branch agent/{tid.lower()}).")
+            continue
+        lower_ids[tid.lower()] = tid
         by_id[tid] = t
         for req in ("title", "write_scope", "verify_cmds", "acceptance_criteria"):
             if not t.get(req):

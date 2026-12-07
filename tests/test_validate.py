@@ -25,3 +25,21 @@ class ValidateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TaskIdTest(unittest.TestCase):
+    def errors_for(self, *ids):
+        return validate_tasks_doc({"tasks": [t(i, [f"src/{n}.py"]) for n, i in enumerate(ids)]})
+
+    def test_valid_ids(self):
+        self.assertEqual(self.errors_for("A-1", "task_2.v3"), [])
+
+    def test_invalid_ids(self):
+        for bad in ["x'y", "a b", "<b>", "", "a" * 65, "-lead"]:
+            with self.subTest(bad=bad):
+                errs = self.errors_for(bad)
+                self.assertTrue(any("invalid id" in e for e in errs), errs)
+
+    def test_case_insensitive_duplicate(self):
+        errs = self.errors_for("Api-1", "api-1")
+        self.assertTrue(any("case-insensitive duplicate" in e for e in errs), errs)
