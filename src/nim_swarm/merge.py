@@ -15,6 +15,7 @@ from .gitops import (
     prepare_worktree,
     remove_worktree,
     sync_integration_into,
+    task_has_live_commit,
     worktree_path_for,
 )
 from .tasks import load_tasks_doc, save_tasks_doc
@@ -45,7 +46,14 @@ def cmd_merge(args: argparse.Namespace) -> int:
         integ_branch = args.target_branch
         rebuild = bool(getattr(args, "rebuild", False))
         wanted = ("APPROVED", "INTEGRATED") if rebuild else ("APPROVED",)
-        to_merge = [t for t in doc["tasks"] if t.get("status") in wanted and t.get("branch")]
+        to_merge = []
+        for t in doc["tasks"]:
+            if t.get("status") not in wanted or not t.get("branch"):
+                continue
+            if not task_has_live_commit(repo, t):
+                print(f"WARNING: skipping {t['id']}: no verified commit on {t['branch']} (run 'sw retry {t['id']}').")
+                continue
+            to_merge.append(t)
         if not to_merge and not branch_exists(repo, integ_branch):
             print("No APPROVED tasks ready to merge.")
             return 0

@@ -207,3 +207,14 @@ def discard_worktree_changes(wt: Path) -> list[str]:
         run_cmd(["git", "checkout", "--", "."], cwd=wt, timeout=30)
         run_cmd(["git", "clean", "-fdq"], cwd=wt, timeout=30)
     return sorted(set(paths))
+
+
+def task_has_live_commit(repo: Path, task: dict) -> bool:
+    """True when the task's verified commit is on its branch and the branch has work beyond its base."""
+    branch, commit, base = task.get("branch"), task.get("commit_hash"), task.get("base_commit")
+    if not branch or not commit or not branch_exists(repo, branch):
+        return False
+    if not branch_contains(repo, branch, commit):
+        return False
+    tip = rev_parse(repo, f"refs/heads/{branch}")
+    return not (base and tip == rev_parse(repo, base))

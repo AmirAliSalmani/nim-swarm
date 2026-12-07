@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .agents import parse_opencode_jsonl
 from .common import DECISIONS_FILE_NAME, HS_PROTO, H_PROTO, OPENCODE_CONFIG_NAME, SPEC_FILE_NAME, SWARM_DIR_NAME, TASKS_FILE_NAME, atomic_write_text, atomic_write_yaml, check_proxy_health, emit_event, read_control, set_paused, utc_now
-from .gitops import git_current_branch, git_root
+from .gitops import git_current_branch, git_root, task_has_live_commit
 from .skills import save_skills_catalog, scan_skills
 from .tasks import load_tasks_doc, save_tasks_doc, validate_tasks_doc
 
@@ -205,8 +205,8 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if t.get("status") not in ("AWAITING_APPROVAL", "NEEDS_REVIEW", "CHANGES_REQUIRED", "NEEDS_HUMAN"):
         print(f"Task {t['id']} is already '{t.get('status')}'.")
         return 0
-    if not t.get("commit_hash"):
-        print(f"ERROR: Task {t['id']} has no verified commit to approve.", file=sys.stderr)
+    if not task_has_live_commit(repo, t):
+        print(f"ERROR: Task {t['id']} has no verified commit on {t.get('branch') or '(no branch)'}; re-run it with 'sw retry {t['id']}'.", file=sys.stderr)
         return 1
     t["status"] = "APPROVED"
     t["human_approved_at"] = utc_now()
