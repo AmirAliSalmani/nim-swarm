@@ -37,7 +37,7 @@ class ScriptHygieneTest(unittest.TestCase):
                     self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_no_hardcoded_home_paths(self):
-        res = subprocess.run(["git", "grep", "-n", "/home/", "--", ".", ":!docs"], cwd=ROOT,
+        res = subprocess.run(["git", "grep", "-n", "/" + "home/", "--", ".", ":!docs"], cwd=ROOT,
                              capture_output=True, text=True)
         self.assertEqual(res.stdout, "")
 
