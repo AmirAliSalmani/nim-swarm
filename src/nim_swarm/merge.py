@@ -104,7 +104,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
         for t in to_merge:
             store.update(t["id"], status="INTEGRATED", integrated_commit=integ_head)
-            remove_worktree(repo, worktree_path_for(repo, t["id"].lower()))
+            for suffix in ("", "race-{}-a", "race-{}-b"):
+                remove_worktree(repo, worktree_path_for(repo, suffix.format(t["id"].lower()) or t["id"].lower()))
         doc = store.read()
         emit_event(repo, "MERGE_COMPLETED", tasks=merged_ids, branch=integ_branch, commit=integ_head[:8])
 

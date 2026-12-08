@@ -18,7 +18,7 @@ from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_j
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
 from .gitops import collect_modified_files, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
-from .review import call_litellm_json, run_independent_review
+from .review import call_litellm_json, finalize_after_review, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
 from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
@@ -70,6 +70,26 @@ def prepare_task_worktree(
             detail = (res.stdout + res.stderr).strip().splitlines()
             raise DependencyMergeError(f"{dep_id} ({dep_commit[:8]}): {detail[-1] if detail else 'merge failed'}")
     return wt, git_head(wt)
+
+
+def apply_review_outcome(repo: Path, task: dict[str, Any], review_status: str, review_payload: dict[str, Any] | None,
+                         review_meta: dict[str, Any], attempt: int, max_attempts: int) -> None:
+    """Set status/feedback from an independent review and emit the matching event (shared by run and race)."""
+    tid, commit = task["id"], str(task.get("commit_hash") or "")[:8]
+    risk = str(task.get("risk") or "medium").lower()
+    task["status"] = finalize_after_review(review_status, risk, attempt, max_attempts)
+    if task["status"] == "AWAITING_APPROVAL":
+        task["last_feedback"] = ""
+        emit_event(repo, "APPROVAL_REQUIRED", task_id=tid, commit=commit, risk=risk)
+    elif task["status"] == "APPROVED":
+        task["last_feedback"] = ""
+        emit_event(repo, "REVIEW_APPROVED", task_id=tid, commit=commit, reviewer=review_meta.get("actual_model"))
+    elif task["status"] == "NEEDS_REVIEW":
+        task["last_feedback"] = f"Independent reviewer unavailable: {review_meta.get('error')}"
+        emit_event(repo, "REVIEW_UNAVAILABLE", task_id=tid, error=review_meta.get("error"))
+    else:
+        task["last_feedback"] = json.dumps(review_payload, indent=2)
+        emit_event(repo, "REVIEW_REJECTED", task_id=tid, attempt=attempt, blocking=(review_payload or {}).get("blocking", []))
 
 
 def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: RunContext) -> dict[str, Any]:
@@ -225,22 +245,7 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
                     repo, task, diff_res.stdout, ci_log, port, token
                 )
                 task["review"] = review_payload or {"error": review_meta.get("error")}
-                if review_status == "APPROVE":
-                    if risk == "high":
-                        task["status"] = "AWAITING_APPROVAL"
-                        emit_event(repo, "APPROVAL_REQUIRED", task_id=tid, commit=commit_hash[:8], risk=risk)
-                    else:
-                        task["status"] = "APPROVED"
-                        emit_event(repo, "REVIEW_APPROVED", task_id=tid, commit=commit_hash[:8], reviewer=review_meta.get("actual_model"))
-                    task["last_feedback"] = ""
-                elif review_status == "NEEDS_REVIEW":
-                    task["status"] = "NEEDS_REVIEW"
-                    task["last_feedback"] = f"Independent reviewer unavailable: {review_meta.get('error')}"
-                    emit_event(repo, "REVIEW_UNAVAILABLE", task_id=tid, error=review_meta.get("error"))
-                else:
-                    task["last_feedback"] = json.dumps(review_payload, indent=2)
-                    task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
-                    emit_event(repo, "REVIEW_REJECTED", task_id=tid, attempt=attempt, blocking=(review_payload or {}).get("blocking", []))
+                apply_review_outcome(repo, task, review_status, review_payload, review_meta, attempt, max_attempts)
 
     store.update(tid, **task)
 
@@ -477,7 +482,10 @@ def cmd_race(args: argparse.Namespace) -> int:
         by_id = {t["id"]: t for t in doc["tasks"]}
         capture_baseline(repo, doc)
         skill_block, _, _ = load_task_skills(repo, task, catalog)
-        emit_event(repo, "RACE_STARTED", task_id=task["id"])
+        attempt = int(task.get("attempts") or 0) + 1
+        max_attempts = int(task.get("max_attempts") or 3)
+        task = store.update(task["id"], status="RUNNING", attempts=attempt, started_at=utc_now())
+        emit_event(repo, "RACE_STARTED", task_id=task["id"], attempt=attempt)
 
         def run_candidate(slot: str, model_alias: str) -> dict[str, Any]:
             branch = f"race/{task['id'].lower()}-{slot.lower()}"
@@ -512,8 +520,15 @@ def cmd_race(args: argparse.Namespace) -> int:
                                                  [f for f in final_changes if f not in out_of_scope])
                 discard_worktree_changes(wt)
             diff_txt = run_cmd(["git", "diff", f"{cand_base}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
+            append_jsonl(repo / SWARM_DIR_NAME / "metrics.jsonl", {
+                "timestamp": utc_now(), "task_id": task["id"], "attempt": attempt, "worker": f"race-{slot}",
+                "logical_model": model_alias, "risk": str(task.get("risk") or "medium").lower(),
+                "oc_exit_code": rc, "timed_out": rc == 124, "total_seconds": elapsed,
+                "changed_files": changed, "write_scope_ok": scope_ok, "unauthorized_files": unauth,
+                "tests_passed": tests_ok, "commit": commit,
+            })
             return {
-                "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),
+                "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt), "timed_out": rc == 124,
                 "rc": rc, "elapsed": elapsed, "scope_ok": scope_ok,
                 "unauthorized": unauth, "tests_ok": tests_ok, "ci_log": ci_log,
                 "commit": commit, "diff": diff_txt, "base": cand_base,
@@ -527,51 +542,44 @@ def cmd_race(args: argparse.Namespace) -> int:
 
         passing = [r for r in (res_a, res_b) if r["scope_ok"] and r["tests_ok"] and r["commit"]]
         if not passing:
-            task["status"] = "NEEDS_HUMAN"
-            task["last_feedback"] = "Blind Best-of-2: Neither candidate passed write-scope + tests."
-            store.update(task["id"], **task)
+            store.update(task["id"], status="NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED",
+                         last_feedback="Blind Best-of-2: Neither candidate passed write-scope + tests.")
             return 2
 
+        judged: dict[str, Any] | None = None
         if len(passing) == 1:
             winner = passing[0]
-            r_status, r_payload, _ = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
-            task["branch"] = winner["branch"]
-            task["base_commit"] = winner["base"]
-            task["commit_hash"] = winner["commit"]
-            task["assigned_model"] = winner["model"]
-            task["status"] = "APPROVED" if r_status == "APPROVE" else r_status
-            task["review"] = r_payload
-            store.update(task["id"], **task)
-            return 0 if task["status"] == "APPROVED" else 2
+        else:
+            sys_p = (
+                "You are a blind, read-only code judge comparing Candidate A and Candidate B (both passed tests). "
+                'Return ONLY valid JSON: {"winner": "A" | "B" | "NONE", "rationale": str, "blocking_issues": [str]}'
+            )
+            usr_p = (
+                f"## TASK {task['id']}: {task['title']}\n"
+                f"## CANDIDATE A DIFF\n```diff\n{res_a['diff'][:18000]}\n```\n\n"
+                f"## CANDIDATE B DIFF\n```diff\n{res_b['diff'][:18000]}\n```\n"
+            )
+            ok, judged, meta = call_litellm_json(port, token, "reviewer", sys_p, usr_p)
+            if not ok or not judged or judged.get("winner") not in ("A", "B"):
+                store.update(task["id"], status="NEEDS_REVIEW",
+                             last_feedback=f"Blind judge unavailable: {judged or meta.get('error')}")
+                return 2
+            winner = res_a if judged["winner"] == "A" else res_b
+            print(f"Blind judge picked Candidate {winner['slot']} ({winner['model']}): {judged.get('rationale','')[:160]}")
 
-        sys_p = (
-            "You are a blind, read-only code judge comparing Candidate A and Candidate B (both passed tests). "
-            'Return ONLY valid JSON: {"winner": "A" | "B" | "NONE", "rationale": str, "blocking_issues": [str]}'
-        )
-        usr_p = (
-            f"## TASK {task['id']}: {task['title']}\n"
-            f"## CANDIDATE A DIFF\n```diff\n{res_a['diff'][:18000]}\n```\n\n"
-            f"## CANDIDATE B DIFF\n```diff\n{res_b['diff'][:18000]}\n```\n"
-        )
-        ok, judged, meta = call_litellm_json(port, token, "reviewer", sys_p, usr_p)
-        if not ok or not judged or judged.get("winner") not in ("A", "B"):
-            task["status"] = "NEEDS_REVIEW"
-            task["last_feedback"] = f"Blind judge unavailable: {judged or meta.get('error')}"
-            store.update(task["id"], **task)
-            return 2
+        for cand in (res_a, res_b):
+            if cand is not winner:
+                remove_worktree(repo, Path(cand["wt"]))
+                run_cmd(["git", "branch", "-D", cand["branch"]], cwd=repo, timeout=15)
 
-        winner = res_a if judged["winner"] == "A" else res_b
-        loser = res_b if judged["winner"] == "A" else res_a
-        remove_worktree(repo, Path(loser["wt"]))
-        task["branch"] = winner["branch"]
-        task["base_commit"] = winner["base"]
-        task["commit_hash"] = winner["commit"]
-        task["assigned_model"] = winner["model"]
-        task["status"] = "AWAITING_APPROVAL" if str(task.get("risk", "medium")).lower() == "high" else "APPROVED"
-        task["review"] = judged
+        task.update(branch=winner["branch"], base_commit=winner["base"], commit_hash=winner["commit"],
+                    assigned_model=winner["model"])
+        r_status, r_payload, r_meta = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
+        task["review"] = dict(r_payload or {"error": r_meta.get("error")}, judge=judged) if judged else (r_payload or {"error": r_meta.get("error")})
+        apply_review_outcome(repo, task, r_status, r_payload, r_meta, attempt, max_attempts)
         store.update(task["id"], **task)
-        emit_event(repo, "RACE_COMPLETED", task_id=task["id"], winner=winner["slot"], model=winner["model"])
-        print(f"Blind judge picked Candidate {winner['slot']} ({winner['model']}): {judged.get('rationale','')[:160]}")
-        return 0
+        emit_event(repo, "RACE_COMPLETED", task_id=task["id"], winner=winner["slot"], model=winner["model"], status=task["status"])
+        print(f"Race {task['id']}: winner {winner['slot']} ({winner['model']}) | review={r_status} | status={task['status']}")
+        return 0 if task["status"] in ("APPROVED", "AWAITING_APPROVAL") else 2
     finally:
         lock.close()

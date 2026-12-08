@@ -107,3 +107,12 @@ def run_independent_review(
         parsed["status"] = "CHANGES_REQUIRED"
         parsed["recommendation"] = "REVISE"
     return parsed["status"], parsed, meta
+
+
+def finalize_after_review(review_status: str, risk: str, attempt: int, max_attempts: int) -> str:
+    """The one status transition after an independent review (normal path and race)."""
+    if review_status == "APPROVE":
+        return "AWAITING_APPROVAL" if str(risk).lower() == "high" else "APPROVED"
+    if review_status == "NEEDS_REVIEW":
+        return "NEEDS_REVIEW"
+    return "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
