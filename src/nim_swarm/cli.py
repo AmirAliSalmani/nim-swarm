@@ -339,4 +339,7 @@ def main() -> int:
         return dispatch[args.cmd](args)
     except Exception as exc:
         print(f"SWARM ERROR: {exc}", file=sys.stderr)
+        if os.environ.get("SWARM_DEBUG") == "1":
+            import traceback
+            traceback.print_exc()
         return 1

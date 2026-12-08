@@ -126,3 +126,39 @@ class GateTighteningTest(CliCase):
         self.assertNotEqual(res.returncode, 0, out)
         self.assertIn("verify_timeout_seconds", out)
         self.assertIn("final_verify_timeout_seconds", out)
+
+
+class DiagnosticsTest(unittest.TestCase):
+    def test_tail_lines_large_file(self):
+        import sys
+        import time
+        from tests.helpers import ROOT
+        sys.path.insert(0, str(ROOT / "src"))
+        from nim_swarm.common import tail_lines
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "big.jsonl"
+            with open(p, "w") as f:
+                line = "x" * 99 + "\n"
+                for _ in range(100_000):
+                    f.write(line)
+                for i in range(5):
+                    f.write(f"last-{i}\n")
+            t0 = time.monotonic()
+            out = tail_lines(p, 5)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertEqual(out, [f"last-{i}" for i in range(5)])
+            self.assertEqual(tail_lines(Path(d) / "missing", 5), [])
+
+    def test_debug_env_prints_traceback(self):
+        import subprocess
+        from tests.helpers import swarm_cmd, swarm_env
+        with tempfile.TemporaryDirectory() as d:
+            repo = make_repo(Path(d))
+            env = swarm_env(repo, env={"SWARM_DEBUG": "1"})
+            res = subprocess.run(swarm_cmd("validate"), cwd=str(repo), env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SWARM ERROR:", res.stderr)
+            self.assertIn("Traceback", res.stderr)
+            env.pop("SWARM_DEBUG")
+            res = subprocess.run(swarm_cmd("validate"), cwd=str(repo), env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotIn("Traceback", res.stderr)

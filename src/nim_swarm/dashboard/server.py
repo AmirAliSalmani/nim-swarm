@@ -14,11 +14,13 @@ import os
 import subprocess
 import sys
 import threading
+import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
 from ..agents import parse_opencode_jsonl
-from ..common import H_PROTO, SWARM_DIR_NAME, TASKS_FILE_NAME, check_proxy_health, clean_env, emit_event, read_control, run_cmd
+from ..common import H_PROTO, SWARM_DIR_NAME, TASKS_FILE_NAME, check_proxy_health, clean_env, emit_event, read_control, run_cmd, tail_lines
 from ..gitops import git_current_branch, git_head, git_root
 from ..tasks import load_tasks_doc
 
@@ -93,6 +95,15 @@ def cmd_ui(args: argparse.Namespace) -> int:
         allowed_hosts.add(f"{host}:{ui_port}")
     ui_log = repo / SWARM_DIR_NAME / "ui.log"
     swarm_cmd = [sys.executable, "-m", "nim_swarm"]
+
+    health_cache = {"at": -1e9, "ok": False}
+
+    def cached_proxy_health() -> bool:
+        # The dashboard polls every few seconds; probing the proxy each time is wasted work.
+        now = time.monotonic()
+        if now - health_cache["at"] > 10:
+            health_cache.update(at=now, ok=check_proxy_health(proxy_port))
+        return health_cache["ok"]
 
     job_lock = threading.Lock()
     job_state: dict[str, Any] = {"proc": None, "name": None, "lines": []}
@@ -221,7 +232,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 metrics = []
                 mp = repo / SWARM_DIR_NAME / "metrics.jsonl"
                 if mp.exists():
-                    for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
+                    for ln in tail_lines(mp, 80):
                         if ln.strip():
                             try:
                                 metrics.append(json.loads(ln))
@@ -231,7 +242,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 events = []
                 ep = repo / SWARM_DIR_NAME / "events.jsonl"
                 if ep.exists():
-                    for ln in ep.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
+                    for ln in tail_lines(ep, 80):
                         if ln.strip():
                             try:
                                 events.append(json.loads(ln))
@@ -260,7 +271,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     "repo": repo.name,
                     "branch": git_current_branch(repo),
                     "proxy_port": proxy_port,
-                    "proxy_healthy": check_proxy_health(proxy_port),
+                    "proxy_healthy": cached_proxy_health(),
                     "paused": read_control(repo).get("paused", False),
                     "running_job": active_name,
                     "job_output": out_txt,
@@ -330,7 +341,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
     url = f"{H_PROTO}{host}:{ui_port}"
     print(f"Swarm Project Control Center v1.5 running at: {url}  (Ctrl+C to stop)", flush=True)
     if not args.no_open and host in ("127.0.0.1", "localhost"):
-        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        webbrowser.open(url)
 
     srv = http.server.ThreadingHTTPServer((host, ui_port), Handler)
     try:

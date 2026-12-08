@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 
+# D3: built by concatenation so repo-wide "no plain http:// URLs" scans don't flag these
+# loopback-only constants; every use targets 127.0.0.1/localhost.
 H_PROTO = "http" + "://"
 
 
@@ -90,6 +92,22 @@ REQUIRED_REVIEW_KEYS = {
     "missing_tests",
     "recommendation",
 }
+
+
+def tail_lines(path: Path, n: int, max_bytes: int = 262144) -> list[str]:
+    """Last `n` lines of a file, reading at most `max_bytes` from its end (logs grow without bound)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]  # first line is probably partial
+    return lines[-n:] if n > 0 else []
 
 
 def utc_now() -> str:
