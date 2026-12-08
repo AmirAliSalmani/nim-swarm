@@ -274,6 +274,12 @@ class TamperTest(RepoCase):
         self.assertEqual(a["status"], "NEEDS_HUMAN", res.stdout + res.stderr)
         self.assertIn("notes.txt", a["last_feedback"])
 
+    def test_fingerprint_ignores_state_write_temp_files(self):
+        # tasks.yaml is saved via .tasks.yaml.<rand>.tmp; the other lane's save must not look like tampering.
+        before = gitops.main_repo_fingerprint(self.repo)
+        (self.repo / ".tasks.yaml.ab12cd.tmp").write_text("partial\n")
+        self.assertEqual(gitops.fingerprint_changes(before, gitops.main_repo_fingerprint(self.repo)), [])
+
     def test_clean_attempt_not_flagged(self):
         from tests.helpers import events
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]},

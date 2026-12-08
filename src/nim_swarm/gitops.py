@@ -105,6 +105,8 @@ def main_repo_fingerprint(repo: Path) -> tuple[str, list[str]]:
         path = line[3:]
         if path.startswith(FINGERPRINT_IGNORE[0]) or path == FINGERPRINT_IGNORE[1]:
             continue
+        if path.startswith(".tasks.yaml.") and path.endswith(".tmp"):
+            continue  # atomic_write_text's temp file for a concurrent state save
         # A file that was already dirty keeps the same status line when edited again, so the
         # entry carries its size and mtime too.
         target = path.split(" -> ")[-1].strip('"')
