@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tests.helpers import ROOT
 
-SCRIPTS = [ROOT / "bin" / "swarm", ROOT / "bin" / "cswarm", ROOT / "install.sh"]
+SCRIPTS = [ROOT / "bin" / "swarm", ROOT / "bin" / "cswarm", ROOT / "install.sh", ROOT / "uninstall.sh"]
 
 
 def free_port() -> int:
