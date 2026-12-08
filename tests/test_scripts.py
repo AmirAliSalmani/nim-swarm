@@ -28,6 +28,59 @@ class CswarmTest(unittest.TestCase):
         self.assertNotIn("Bearer ${", text)
 
 
+FAKE_CURL = r"""#!/usr/bin/env bash
+# Fake curl: health checks succeed; /v1/messages returns a 2 KB body, honouring -o and -w.
+out=""; fmt=""; data=""; url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) fmt="$2"; shift 2 ;;
+    -d) data="$2"; shift 2 ;;
+    -H|--noproxy) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[[ "$url" == */health/* ]] && exit 0
+printf '%s\n' "$data" >> "$FAKE_CURL_LOG"
+body=$(head -c 2000 /dev/zero | tr '\0' 'x')
+if [[ -n "$out" ]]; then printf '%s' "$body" > "$out"; else printf '%s' "$body" || exit 23; fi
+printf "${fmt//%\{http_code\}/200}"
+"""
+
+
+class SmokeTest(unittest.TestCase):
+    def _run_smoke(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ["rm", "-rf", d])
+        conf = Path(d) / ".config" / "nim-swarm"
+        conf.mkdir(parents=True)
+        (conf / "keys.env").write_text("LITELLM_MASTER_KEY=sk-test\n")
+        fakebin = Path(d) / "bin"
+        fakebin.mkdir()
+        (fakebin / "curl").write_text(FAKE_CURL)
+        (fakebin / "curl").chmod(0o755)
+        log = Path(d) / "curl.log"
+        env = dict(os.environ, HOME=d, PATH=f"{fakebin}:{os.environ['PATH']}", FAKE_CURL_LOG=str(log),
+                   SWARM_PROXY_PORT=str(free_port()))
+        res = subprocess.run(["bash", str(ROOT / "bin" / "cswarm"), "--smoke"], env=env,
+                             capture_output=True, text=True, timeout=30)
+        return res, log.read_text()
+
+    def test_smoke_reports_status_for_both_calls(self):
+        res, _ = self._run_smoke()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((res.stdout).count("HTTP_STATUS:200"), 2, res.stdout)
+        self.assertNotIn("Failed writing body", res.stderr)
+
+    def test_smoke_leaves_room_for_thinking_models(self):
+        _, log = self._run_smoke()
+        bodies = [__import__("json").loads(line) for line in log.splitlines()]
+        self.assertEqual(len(bodies), 2)
+        for b in bodies:
+            self.assertGreaterEqual(b["max_tokens"], 256)
+
+
 class ScriptHygieneTest(unittest.TestCase):
     def test_scripts_parse(self):
         for script in SCRIPTS:
