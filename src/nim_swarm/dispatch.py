@@ -340,6 +340,20 @@ def run_task_safely(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: 
         return None
 
 
+def baseline_ok(repo: Path, baseline: dict[str, Any], args: argparse.Namespace) -> bool:
+    """A red baseline means every task would inherit failures it did not cause: stop unless overridden."""
+    if baseline["all_passed"]:
+        return True
+    if getattr(args, "allow_failing_baseline", False):
+        print("WARNING: baseline_cmds fail on the run base; continuing (--allow-failing-baseline).", flush=True)
+        return True
+    emit_event(repo, "BASELINE_FAILED", commit=str(baseline.get("commit"))[:8], failure_sig=baseline.get("failure_sig"))
+    print(f"BASELINE FAILED at {str(baseline.get('commit'))[:8]}: baseline_cmds do not pass before any agent ran.\n"
+          f"{baseline.get('log_tail', '')}\n"
+          "Fix the base, or re-run with --allow-failing-baseline.", file=sys.stderr)
+    return False
+
+
 def runnable_tasks(store: TaskStore, in_flight: set[str]) -> list[dict[str, Any]]:
     """READY/CHANGES_REQUIRED tasks whose deps are approved; parks tasks that ran out of attempts."""
     doc = store.read()
@@ -436,7 +450,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         sync_integration(repo)
         base_commit = resolve_run_base(repo)
-        baseline = capture_baseline(repo, doc)
+        baseline = capture_baseline(repo, doc, base_commit)
+        if not baseline_ok(repo, baseline, args):
+            return 3
         emit_event(repo, "RUN_STARTED", commit=base_commit[:8], max_workers=args.max_workers, skills_indexed=catalog["count"])
         print(f"Baseline at {base_commit[:8]} (all_passed={baseline['all_passed']}) | {catalog['count']} skills indexed.", flush=True)
 
@@ -481,7 +497,8 @@ def cmd_race(args: argparse.Namespace) -> int:
         sync_integration(repo)
         base_commit = resolve_run_base(repo)
         by_id = {t["id"]: t for t in doc["tasks"]}
-        capture_baseline(repo, doc)
+        if not baseline_ok(repo, capture_baseline(repo, doc, base_commit), args):
+            return 3
         skill_block, _, _ = load_task_skills(repo, task, catalog)
         attempt = int(task.get("attempts") or 0) + 1
         max_attempts = int(task.get("max_attempts") or 3)

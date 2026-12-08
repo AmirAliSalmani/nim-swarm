@@ -295,9 +295,12 @@ def main() -> int:
     p_run.add_argument("--max-workers", type=int, default=2)
     p_run.add_argument("--once", action="store_true")
     p_run.add_argument("--skip-review", action="store_true")
+    p_run.add_argument("--allow-failing-baseline", action="store_true",
+                       help="dispatch even when baseline_cmds fail on the run base")
 
     p_race = sub.add_parser("race")
     p_race.add_argument("task_id")
+    p_race.add_argument("--allow-failing-baseline", action="store_true")
 
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("--target-branch", default="swarm/integration")
