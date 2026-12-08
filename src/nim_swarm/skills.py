@@ -88,17 +88,30 @@ def scan_skills() -> dict[str, Any]:
                     desc = s[:180]
                     break
         desc = re.sub(r"\s+", " ", desc)[:220]
-        vhash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-
-        # Discover sibling resource files (lazy references/scripts/templates)
+        # Discover sibling resource files (lazy references/scripts/templates). Symlinks are not
+        # followed here, so a link back up the tree cannot loop.
         resources: list[str] = []
         if is_skill_md:
             base = md_path.parent
-            for sub in sorted(base.rglob("*")):
-                if sub.is_file() and sub != md_path and not any(part in skip_dirs for part in sub.parts):
-                    resources.append(str(sub.relative_to(base)))
-                if len(resources) >= 20:
-                    break
+            found: list[str] = []
+            for dpath, dnames, fnames in os.walk(base):
+                dnames[:] = [d for d in dnames if d not in skip_dirs]
+                for fn in fnames:
+                    rel = str((Path(dpath) / fn).relative_to(base))
+                    if rel != md_path.name:
+                        found.append(rel)
+            resources = sorted(found)[:20]
+
+        # The hash covers the resources too: a changed reference file is a changed skill.
+        h = hashlib.sha256(md_path.read_bytes() if md_path.exists() else content.encode("utf-8"))
+        for rel in resources:
+            h.update(rel.encode("utf-8"))
+            try:
+                with open(md_path.parent / rel, "rb") as rf:
+                    h.update(rf.read(1 << 20))
+            except OSError:
+                pass
+        vhash = h.hexdigest()[:12]
 
         entry = {
             "name": name,
@@ -116,8 +129,14 @@ def scan_skills() -> dict[str, Any]:
         else:
             skills[name] = entry
 
+    visited: set[str] = set()
     for root in roots:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            real = os.path.realpath(dirpath)
+            if real in visited:  # symlink loop or a directory reachable twice
+                dirnames[:] = []
+                continue
+            visited.add(real)
             dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
             dp = Path(dirpath)
             if "SKILL.md" in filenames:
@@ -178,8 +197,10 @@ def load_task_skills(
             if dep not in seen and dep in skill_map:
                 queue.append(dep)
 
-    if len(requested) > max_skills:
-        warnings.append(f"Capped skills at {max_skills}; ignored extra: {requested[max_skills:]}")
+    picked = {s["name"] for s in selected}
+    dropped = list(dict.fromkeys(q for q in queue if q not in picked and q in skill_map))
+    if dropped:
+        warnings.append(f"Capped skills at {max_skills}; dropped (requested or dependency): {dropped}")
 
     # Check declared conflicts
     sel_names = {s["name"] for s in selected}

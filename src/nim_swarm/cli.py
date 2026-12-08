@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .agents import parse_opencode_jsonl
-from .common import DECISIONS_FILE_NAME, HS_PROTO, H_PROTO, OPENCODE_CONFIG_NAME, SPEC_FILE_NAME, SWARM_DIR_NAME, TASKS_FILE_NAME, atomic_write_text, atomic_write_yaml, check_proxy_health, emit_event, read_control, set_paused, utc_now
+from .common import DECISIONS_FILE_NAME, OPENCODE_CONFIG_NAME, SPEC_FILE_NAME, SWARM_DIR_NAME, TASKS_FILE_NAME, atomic_write_text, atomic_write_yaml, check_proxy_health, emit_event, read_control, set_paused, utc_now
 from .gitops import git_current_branch, git_root, task_has_live_commit
 from .skills import save_skills_catalog, scan_skills
 from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
@@ -48,28 +48,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     oc_path = repo / OPENCODE_CONFIG_NAME
     if not oc_path.exists() or args.force:
-        oc_cfg = {
-            "$schema": f"{HS_PROTO}opencode.ai/config.json",
-            "provider": {
-                "nim-proxy": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Local NIM LiteLLM Proxy",
-                    "options": {
-                        "baseURL": f"{H_PROTO}127.0.0.1:{port}/v1",
-                        "apiKey": "{env:LITELLM_MASTER_KEY}",
-                    },
-                    "models": {
-                        "architect": {"name": "Architect (Kimi K3.1 Pro)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "architect-b": {"name": "Architect B (Kimi K3.1 Pro, Acct B)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "coder": {"name": "Coder A (Inkling 2 Small, Acct A)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "coder-b": {"name": "Coder B (Inkling 2 Small, Acct B)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "coder-alt": {"name": "Coder Alt (MiniMax M3.1 Flash)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "reviewer": {"name": "Reviewer (Step 5 Preview)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
-                        "fast": {"name": "Fast (Nemotron 3.5 Super VL)", "tool_call": True, "limit": {"context": 262144, "output": 16384}},
-                    },
-                }
-            },
-        }
+        template = (Path(__file__).parent / "templates" / "opencode.json").read_text(encoding="utf-8")
+        oc_cfg = json.loads(template.replace("__PORT__", str(port)))
         atomic_write_text(oc_path, json.dumps(oc_cfg, indent=2) + "\n")
 
     write_vscode_tasks(repo, force=args.force)

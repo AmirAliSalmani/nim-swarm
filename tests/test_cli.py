@@ -162,3 +162,18 @@ class DiagnosticsTest(unittest.TestCase):
             env.pop("SWARM_DEBUG")
             res = subprocess.run(swarm_cmd("validate"), cwd=str(repo), env=env, capture_output=True, text=True, timeout=30)
             self.assertNotIn("Traceback", res.stderr)
+
+
+class InitTemplateTest(unittest.TestCase):
+    def test_init_writes_template_with_port(self):
+        from tests.helpers import ROOT
+        with tempfile.TemporaryDirectory() as d:
+            repo = make_repo(Path(d))
+            res = run_swarm(repo, "init", env={"SWARM_PROXY_PORT": "4555"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            cfg = json.loads((repo / "opencode.json").read_text())
+            prov = cfg["provider"]["nim-proxy"]
+            self.assertIn(":4555/", prov["options"]["baseURL"])
+            self.assertIn("architect-b", prov["models"])
+            self.assertNotIn("model", cfg)
+            self.assertFalse((ROOT / "opencode" / "opencode.example.json").exists())
