@@ -35,6 +35,7 @@ class RunContext:
     run_base: str
 
 
+RACEABLE_STATUSES = frozenset({"READY", "CHANGES_REQUIRED", "NEEDS_HUMAN", "NEEDS_REVIEW"})
 LANES: list[tuple[str, str]] = [("worker-A", "coder"), ("worker-B", "coder-b")]
 
 
@@ -510,9 +511,18 @@ def cmd_race(args: argparse.Namespace) -> int:
             print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
             return 1
         task = matches[0]
+        by_id = {t["id"]: t for t in doc["tasks"]}
+        if task.get("status", "READY") not in RACEABLE_STATUSES:
+            print(f"ERROR: cannot race task in status {task.get('status')} "
+                  f"(allowed: {', '.join(sorted(RACEABLE_STATUSES))}).", file=sys.stderr)
+            return 1
+        unapproved = [d for d in task.get("depends_on") or []
+                      if by_id.get(d, {}).get("status") not in ("APPROVED", "INTEGRATED")]
+        if unapproved:
+            print(f"ERROR: cannot race {task['id']}: dependencies not approved yet: {unapproved}", file=sys.stderr)
+            return 1
         sync_integration(repo)
         base_commit = resolve_run_base(repo)
-        by_id = {t["id"]: t for t in doc["tasks"]}
         if not baseline_ok(repo, capture_baseline(repo, doc, base_commit), args):
             return 3
         skill_block, _, _ = load_task_skills(repo, task, catalog)
@@ -569,10 +579,19 @@ def cmd_race(args: argparse.Namespace) -> int:
             }
 
         print(f"Launching Blind Best-of-2 race for {task['id']} (coder vs coder-alt)...", flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fa = pool.submit(run_candidate, "A", "coder")
-            fb = pool.submit(run_candidate, "B", "coder-alt")
-            res_a, res_b = fa.result(), fb.result()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(run_candidate, "A", "coder")
+                fb = pool.submit(run_candidate, "B", "coder-alt")
+                res_a, res_b = fa.result(), fb.result()
+        except Exception as e:  # noqa: BLE001 - park the task instead of leaving it RUNNING
+            msg = f"internal error: {type(e).__name__}: {e}"
+            for slot in ("a", "b"):
+                remove_worktree(repo, worktree_path_for(repo, f"race-{task['id'].lower()}-{slot}"))
+            store.update(task["id"], status="NEEDS_HUMAN", attempts=attempt - 1, last_feedback=msg)
+            emit_event(repo, "TASK_INTERNAL_ERROR", task_id=task["id"], error=msg)
+            print(f"[{task['id']}] race {msg}", file=sys.stderr)
+            return 1
 
         passing = [r for r in (res_a, res_b) if r["scope_ok"] and r["tests_ok"] and r["commit"]]
         if not passing:

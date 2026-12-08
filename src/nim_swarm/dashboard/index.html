@@ -219,7 +219,7 @@ async function refresh(){
         <td style="white-space:nowrap;">
           <button data-diff="${esc(t.id)}">Diff</button>
           <button data-action="retry" data-task="${esc(t.id)}">Retry</button>
-          <button data-action="race" data-task="${esc(t.id)}">Race</button>
+          ${['READY','CHANGES_REQUIRED','NEEDS_HUMAN','NEEDS_REVIEW'].includes(t.status||'READY')?`<button data-action="race" data-task="${esc(t.id)}">Race</button>`:''}
           ${(t.status==='AWAITING_APPROVAL'||t.status==='NEEDS_REVIEW')?`<button class="primary" data-action="approve" data-task="${esc(t.id)}">Approve</button>`:''}
         </td>
       </tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks.yaml yet.</td></tr>';

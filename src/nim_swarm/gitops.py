@@ -105,13 +105,21 @@ def main_repo_fingerprint(repo: Path) -> tuple[str, list[str]]:
         path = line[3:]
         if path.startswith(FINGERPRINT_IGNORE[0]) or path == FINGERPRINT_IGNORE[1]:
             continue
-        entries.append(line)
+        # A file that was already dirty keeps the same status line when edited again, so the
+        # entry carries its size and mtime too.
+        target = path.split(" -> ")[-1].strip('"')
+        try:
+            st = (repo / target).stat()
+            ident = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            ident = "-"
+        entries.append(f"{line}\t{ident}")
     return head, sorted(entries)
 
 
 def fingerprint_changes(before: tuple[str, list[str]], after: tuple[str, list[str]]) -> list[str]:
     """Human-readable list of what differs between two fingerprints (empty when identical)."""
-    changed = sorted({e[3:] for e in set(before[1]) ^ set(after[1])})
+    changed = sorted({e[3:].split("\t")[0] for e in set(before[1]) ^ set(after[1])})
     if before[0] != after[0]:
         changed.insert(0, f"HEAD {before[0][:8]} -> {after[0][:8]}")
     return changed

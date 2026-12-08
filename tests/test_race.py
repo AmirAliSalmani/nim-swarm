@@ -105,3 +105,43 @@ class RaceGateTest(RaceCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RaceGuardTest(RaceCase):
+    def test_race_refuses_integrated_task(self):
+        res, r = self.race({"status": "INTEGRATED"}, {"R@coder": PASS_A, "R@coder-alt": PASS_B}, [APPROVE_REVIEW])
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("cannot race task in status INTEGRATED", res.stdout + res.stderr)
+        self.assertEqual(r["status"], "INTEGRATED")
+        self.assertEqual(self.llm.requests(), [])
+
+    def test_race_refuses_unapproved_dependency(self):
+        from tests.helpers import add_task
+        res, _ = self.race({}, {"R@coder": PASS_A}, [APPROVE_REVIEW])  # sets up repo + llm; R approved
+        add_task(self.repo, {"id": "H", "title": "h", "write_scope": ["src/h.py"], "verify_cmds": ["true"],
+                             "status": "AWAITING_APPROVAL", "risk": "high"})
+        add_task(self.repo, {"id": "D", "title": "d", "write_scope": ["src/d.py"], "verify_cmds": ["true"],
+                             "depends_on": ["H"]})
+        res = run_swarm(self.repo, "race", "D", env={"SWARM_PROXY_PORT": str(self.llm.port)},
+                        plan={"D@coder": {"write": {"src/d.py": "D\n"}}})
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("dependencies not approved", res.stdout + res.stderr)
+        self.assertEqual(tasks_by_id(self.repo)["D"]["status"], "READY")
+
+    def test_race_internal_error_releases_task(self):
+        from nim_swarm import gitops  # noqa: F401
+        write_tasks(self.repo, [{"id": "R", "title": "r", "write_scope": ["src/r.py"], "verify_cmds": ["true"]}])
+        top = Path(git(self.repo, "rev-parse", "--show-toplevel"))
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"SWARM_WORKTREE_ROOT": str(self.tmp / "wt")}):
+            blocker = gitops.worktree_path_for(top, "race-r-a")
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text("not a dir\n")
+        self.llm = start_fake_litellm(self.tmp, [json.dumps(APPROVE_REVIEW)])
+        res = run_swarm(self.repo, "race", "R", env={"SWARM_PROXY_PORT": str(self.llm.port)},
+                        plan={"R@coder": PASS_A, "R@coder-alt": PASS_B})
+        r = tasks_by_id(self.repo)["R"]
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotEqual(r["status"], "RUNNING", res.stdout + res.stderr)
+        self.assertEqual(int(r.get("attempts") or 0), 0)
+        self.assertIn("internal error", r["last_feedback"])

@@ -93,6 +93,18 @@ class MergeTest(unittest.TestCase):
         self.assertIn("src/a.py", self.integ_files())
         self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "INTEGRATED")
 
+    def test_failed_rebuild_keeps_integration(self):
+        write_tasks(self.repo, [task("A")])
+        self.sw("run", "--skip-review")
+        self.assertEqual(self.sw("merge").returncode, 0)
+        tip = self.integ_tip()
+        update_doc(self.repo, final_verify_cmds=["false"])
+        res = self.sw("merge", "--rebuild")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(self.integ_tip(), tip)
+        self.assertIn("src/a.py", self.integ_files())
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "INTEGRATED")
+
 
 if __name__ == "__main__":
     unittest.main()

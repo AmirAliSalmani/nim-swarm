@@ -264,6 +264,16 @@ class TamperTest(RepoCase):
         self.assertEqual(ev[-1]["task_id"], "A")
         self.assertIn("evil.txt", " ".join(ev[-1]["paths"]))
 
+    def test_edit_to_already_dirty_file_is_flagged(self):
+        self.commit_file("notes.txt", "original\n")
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]}])
+        (self.repo / "notes.txt").write_text("my uncommitted edit\n")
+        plan = {"A": {"write": {"src/a.py": "A\n"}, "write_abs": {str(self.repo / "notes.txt"): "agent was here\n"}}}
+        res = run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        a = tasks_by_id(self.repo)["A"]
+        self.assertEqual(a["status"], "NEEDS_HUMAN", res.stdout + res.stderr)
+        self.assertIn("notes.txt", a["last_feedback"])
+
     def test_clean_attempt_not_flagged(self):
         from tests.helpers import events
         write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]},

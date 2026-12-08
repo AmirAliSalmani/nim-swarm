@@ -60,9 +60,12 @@ def cmd_merge(args: argparse.Namespace) -> int:
             return 0
 
         if rebuild:
-            integ_wt = worktree_path_for(repo, "integration")
-            prepare_worktree(repo, integ_wt, integ_branch, git_head(repo), reset=True)
+            # Rebuild on a scratch branch; the real integration branch moves only after verify passes.
+            work_branch = f"{integ_branch}-rebuild"
+            integ_wt = worktree_path_for(repo, "_rebuild")
+            prepare_worktree(repo, integ_wt, work_branch, git_head(repo), reset=True)
         else:
+            work_branch = integ_branch
             integ_wt = open_integration_worktree(repo, integ_branch)
         try:
             sync_integration_into(repo, integ_wt)
@@ -79,6 +82,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     run_cmd(["git", "merge", "--abort"], cwd=integ_wt, timeout=15)
                     run_cmd(["git", "reset", "--hard", pre_tip], cwd=integ_wt, timeout=30)
                     first = ((res.stdout + "\n" + res.stderr).strip().splitlines() or ["merge failed"])[0]
+                    if rebuild:
+                        print(f"REBUILD ABORTED: {t['id']} conflicts ({first}); {integ_branch} left unchanged.")
+                        return 1
                     store.update(t["id"], status="NEEDS_HUMAN", last_feedback=f"merge conflict on {integ_branch}: {first}")
                     emit_event(repo, "MERGE_CONFLICT", task_id=t["id"], branch=br)
                     print(f"MERGE CONFLICT on {t['id']} ({br}): {first}")
@@ -102,6 +108,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
             integ_head = git_head(integ_wt)
         finally:
             remove_worktree(repo, integ_wt)
+            if rebuild:
+                if 'integ_head' in locals():
+                    run_cmd(["git", "branch", "-f", integ_branch, integ_head], cwd=repo, timeout=15)
+                run_cmd(["git", "branch", "-D", work_branch], cwd=repo, timeout=15)
 
         for t in to_merge:
             store.update(t["id"], status="INTEGRATED", integrated_commit=integ_head)
