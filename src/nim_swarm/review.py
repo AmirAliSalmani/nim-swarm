@@ -12,6 +12,18 @@ from typing import Any
 from .agents import throttle_aggregate_rpm
 from .common import REQUIRED_REVIEW_KEYS, SPEC_FILE_NAME
 
+DEFAULT_REVIEW_MAX_DIFF_CHARS = 60000
+SPEC_PROMPT_CHARS = 20000
+CI_LOG_PROMPT_CHARS = 8000
+
+
+def clip(text: str, limit: int, label: str, keep: str = "head") -> tuple[str, bool]:
+    """Cut `text` to `limit` chars (the start, or the end with keep="tail") and say so in-band."""
+    if len(text) <= limit:
+        return text, False
+    kept = text[-limit:] if keep == "tail" else text[:limit]
+    return f"{kept}\n[TRUNCATED: showing {limit} of {len(text)} chars of {label}]", True
+
 
 def call_litellm_json(
     port: int,
@@ -59,7 +71,14 @@ def call_litellm_json(
         if content.startswith("```"):
             content = re.sub(r"^```(?:json)?\s*", "", content)
             content = re.sub(r"\s*```$", "", content)
-        parsed = json.loads(content)
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            meta["error"] = (
+                "reviewer returned non-JSON content (response_format may be unsupported or dropped): "
+                f"{content[:120]!r}"
+            )
+            return False, None, meta
         if not isinstance(parsed, dict):
             meta["error"] = "Reviewer JSON root is not an object."
             return False, None, meta
@@ -77,8 +96,16 @@ def run_independent_review(
     ci_log: str,
     port: int,
     token: str,
+    max_diff_chars: int = DEFAULT_REVIEW_MAX_DIFF_CHARS,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    if len(diff_text) > max_diff_chars:
+        # Fail closed: a reviewer that sees only part of a diff cannot approve all of it.
+        meta = {"http_status": None, "actual_model": None, "total_seconds": 0.0,
+                "error": f"diff exceeds review_max_diff_chars ({len(diff_text)} > {max_diff_chars})"}
+        return "NEEDS_REVIEW", None, meta
     spec_text = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else "(no SPEC.md)"
+    spec_text, _ = clip(spec_text, SPEC_PROMPT_CHARS, "SPEC.md")
+    ci_text, _ = clip(ci_log, CI_LOG_PROMPT_CHARS, "CI output (showing the end)", keep="tail")
     system_prompt = (
         "You are an independent, read-only senior code reviewer. "
         "Verify the diff strictly against SPEC.md, acceptance criteria, and CI output. "
@@ -88,13 +115,13 @@ def run_independent_review(
         '"minor": [str], "security": [str], "missing_tests": [str], "recommendation": "MERGE" | "REVISE"}'
     )
     user_prompt = (
-        f"## SPEC.md\n{spec_text[:12000]}\n\n"
+        f"## SPEC.md\n{spec_text}\n\n"
         f"## TASK {task['id']}: {task['title']}\n"
         f"Risk: {task.get('risk', 'medium')}\n"
         f"Acceptance criteria:\n{json.dumps(task.get('acceptance_criteria', []), indent=2)}\n"
         f"Allowed write_scope:\n{json.dumps(task.get('write_scope', []), indent=2)}\n\n"
-        f"## VERIFIED DIFF\n```diff\n{diff_text[:28000]}\n```\n\n"
-        f"## DETERMINISTIC CI OUTPUT\n```\n{ci_log[:8000]}\n```\n"
+        f"## VERIFIED DIFF\n```diff\n{diff_text}\n```\n\n"
+        f"## DETERMINISTIC CI OUTPUT\n```\n{ci_text}\n```\n"
     )
     ok, parsed, meta = call_litellm_json(port, token, "reviewer", system_prompt, user_prompt)
     if not ok or parsed is None:

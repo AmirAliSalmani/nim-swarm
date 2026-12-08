@@ -18,7 +18,7 @@ from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_j
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
 from .gitops import collect_modified_files, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
-from .review import call_litellm_json, finalize_after_review, run_independent_review
+from .review import DEFAULT_REVIEW_MAX_DIFF_CHARS, SPEC_PROMPT_CHARS, call_litellm_json, clip, finalize_after_review, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
 from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
@@ -137,7 +137,7 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     prompt = (
         f"You are executing task {tid}: {task['title']}.\n"
         f"Contract version: {doc.get('contract_version', 1)} | Risk: {risk}.\n\n"
-        f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
+        f"SPEC.md:\n{clip(spec_excerpt, SPEC_PROMPT_CHARS, 'SPEC.md')[0]}\n\n"
         f"Acceptance criteria:\n"
         + "\n".join(f"- {c}" for c in task.get("acceptance_criteria", []))
         + skill_block
@@ -242,7 +242,8 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
             else:
                 diff_res = run_cmd(["git", "diff", f"{base_commit}..{commit_hash}"], cwd=wt, timeout=30)
                 review_status, review_payload, review_meta = run_independent_review(
-                    repo, task, diff_res.stdout, ci_log, port, token
+                    repo, task, diff_res.stdout, ci_log, port, token,
+                    max_diff_chars=int(doc.get("review_max_diff_chars") or DEFAULT_REVIEW_MAX_DIFF_CHARS),
                 )
                 task["review"] = review_payload or {"error": review_meta.get("error")}
                 apply_review_outcome(repo, task, review_status, review_payload, review_meta, attempt, max_attempts)
@@ -494,7 +495,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             spec_excerpt = (repo / SPEC_FILE_NAME).read_text(encoding="utf-8") if (repo / SPEC_FILE_NAME).exists() else ""
             prompt = (
                 f"Execute task {task['id']}: {task['title']}.\n"
-                f"SPEC.md:\n{spec_excerpt[:10000]}\n\n"
+                f"SPEC.md:\n{clip(spec_excerpt, SPEC_PROMPT_CHARS, 'SPEC.md')[0]}\n\n"
                 f"Acceptance criteria:\n" + "\n".join(f"- {c}" for c in task["acceptance_criteria"])
                 + skill_block
                 + f"\n\nSTRICT: Only modify files matching {json.dumps(task['write_scope'])}. "
@@ -556,8 +557,8 @@ def cmd_race(args: argparse.Namespace) -> int:
             )
             usr_p = (
                 f"## TASK {task['id']}: {task['title']}\n"
-                f"## CANDIDATE A DIFF\n```diff\n{res_a['diff'][:18000]}\n```\n\n"
-                f"## CANDIDATE B DIFF\n```diff\n{res_b['diff'][:18000]}\n```\n"
+                f"## CANDIDATE A DIFF\n```diff\n{clip(res_a['diff'], 18000, 'candidate A diff')[0]}\n```\n\n"
+                f"## CANDIDATE B DIFF\n```diff\n{clip(res_b['diff'], 18000, 'candidate B diff')[0]}\n```\n"
             )
             ok, judged, meta = call_litellm_json(port, token, "reviewer", sys_p, usr_p)
             if not ok or not judged or judged.get("winner") not in ("A", "B"):
@@ -574,7 +575,9 @@ def cmd_race(args: argparse.Namespace) -> int:
 
         task.update(branch=winner["branch"], base_commit=winner["base"], commit_hash=winner["commit"],
                     assigned_model=winner["model"])
-        r_status, r_payload, r_meta = run_independent_review(repo, task, winner["diff"], winner["ci_log"], port, token)
+        r_status, r_payload, r_meta = run_independent_review(
+            repo, task, winner["diff"], winner["ci_log"], port, token,
+            max_diff_chars=int(doc.get("review_max_diff_chars") or DEFAULT_REVIEW_MAX_DIFF_CHARS))
         task["review"] = dict(r_payload or {"error": r_meta.get("error")}, judge=judged) if judged else (r_payload or {"error": r_meta.get("error")})
         apply_review_outcome(repo, task, r_status, r_payload, r_meta, attempt, max_attempts)
         store.update(task["id"], **task)

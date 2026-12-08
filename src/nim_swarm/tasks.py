@@ -41,6 +41,10 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
     known_skills = set((catalog or {}).get("skills", {}).keys())
     lower_ids: dict[str, str] = {}
 
+    rmd = doc.get("review_max_diff_chars")
+    if rmd is not None and (isinstance(rmd, bool) or not isinstance(rmd, int) or rmd <= 0):
+        errors.append(f"review_max_diff_chars must be a positive integer (got {rmd!r}).")
+
     for idx, t in enumerate(tasks):
         if not isinstance(t, dict):
             errors.append(f"Task #{idx} is not a mapping.")
