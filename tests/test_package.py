@@ -15,7 +15,7 @@ MODULES = {
     "tasks": ["load_tasks_doc", "save_tasks_doc", "validate_tasks_doc"],
     "skills": ["skill_search_roots", "parse_frontmatter", "scan_skills", "save_skills_catalog", "load_task_skills"],
     "verify": ["run_verify_cmds", "capture_baseline"],
-    "agents": ["parse_opencode_jsonl", "opencode_run_cmd", "choose_model_for_attempt", "throttle_aggregate_rpm"],
+    "agents": ["parse_opencode_jsonl", "opencode_run_cmd", "choose_model_for_attempt", "throttle_direct_calls"],
     "review": ["call_litellm_json", "run_independent_review"],
     "dispatch": ["execute_single_task", "cmd_run", "cmd_race"],
     "merge": ["cmd_merge"],

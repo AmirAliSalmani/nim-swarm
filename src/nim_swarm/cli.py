@@ -60,6 +60,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                     },
                     "models": {
                         "architect": {"name": "Architect (Kimi K3.1 Pro)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
+                        "architect-b": {"name": "Architect B (Kimi K3.1 Pro, Acct B)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
                         "coder": {"name": "Coder A (Inkling 2 Small, Acct A)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
                         "coder-b": {"name": "Coder B (Inkling 2 Small, Acct B)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},
                         "coder-alt": {"name": "Coder Alt (MiniMax M3.1 Flash)", "tool_call": True, "limit": {"context": 1000000, "output": 32768}},

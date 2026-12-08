@@ -4,6 +4,7 @@ model_list:
     model: nvidia_nim/moonshotai/kimi-k3.1-pro
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 240
     timeout: 900
     allowed_openai_params:
@@ -13,6 +14,27 @@ model_list:
     model: nvidia_nim/moonshotai/kimi-k3.1-pro
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 2
+    rpm: 35
+    stream_timeout: 240
+    timeout: 900
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: architect-b
+  litellm_params:
+    model: nvidia_nim/moonshotai/kimi-k3.1-pro
+    api_key: os.environ/NVIDIA_SECONDARY_KEY
+    order: 1
+    rpm: 35
+    stream_timeout: 240
+    timeout: 900
+    allowed_openai_params:
+    - reasoning_effort
+- model_name: architect-b
+  litellm_params:
+    model: nvidia_nim/moonshotai/kimi-k3.1-pro
+    api_key: os.environ/NVIDIA_PRIMARY_KEY
+    order: 2
+    rpm: 35
     stream_timeout: 240
     timeout: 900
     allowed_openai_params:
@@ -22,6 +44,7 @@ model_list:
     model: nvidia_nim/thinkingmachines/inkling-2-small
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -31,6 +54,7 @@ model_list:
     model: nvidia_nim/thinkingmachines/inkling-2-small
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -40,6 +64,7 @@ model_list:
     model: nvidia_nim/thinkingmachines/inkling-2-small
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -49,6 +74,7 @@ model_list:
     model: nvidia_nim/thinkingmachines/inkling-2-small
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -58,6 +84,7 @@ model_list:
     model: nvidia_nim/minimaxai/minimax-m3.1-flash
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 35
     timeout: 600
     allowed_openai_params:
@@ -67,6 +94,7 @@ model_list:
     model: nvidia_nim/minimaxai/minimax-m3.1-flash
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 35
     timeout: 600
     allowed_openai_params:
@@ -76,6 +104,7 @@ model_list:
     model: nvidia_nim/stepfun-ai/step-5-preview
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -85,6 +114,7 @@ model_list:
     model: nvidia_nim/stepfun-ai/step-5-preview
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -94,6 +124,7 @@ model_list:
     model: nvidia_nim/mistralai/mistral-large-4-1t-a52b
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -103,6 +134,7 @@ model_list:
     model: nvidia_nim/mistralai/mistral-large-4-1t-a52b
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 60
     timeout: 600
     allowed_openai_params:
@@ -112,6 +144,7 @@ model_list:
     model: nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 30
     timeout: 180
     allowed_openai_params:
@@ -121,6 +154,7 @@ model_list:
     model: nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 30
     timeout: 180
     allowed_openai_params:
@@ -130,6 +164,7 @@ model_list:
     model: nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b
     api_key: os.environ/NVIDIA_SECONDARY_KEY
     order: 1
+    rpm: 35
     stream_timeout: 30
     timeout: 180
 - model_name: fast-backup
@@ -137,6 +172,7 @@ model_list:
     model: nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b
     api_key: os.environ/NVIDIA_PRIMARY_KEY
     order: 2
+    rpm: 35
     stream_timeout: 30
     timeout: 180
 litellm_settings:
@@ -148,25 +184,20 @@ router_settings:
   cooldown_time: 120
   retry_policy:
     TimeoutErrorRetries: 0
-    RateLimitErrorRetries: 1
+    RateLimitErrorRetries: 0
     ServiceUnavailableErrorRetries: 0
   allowed_fails_policy:
     TimeoutErrorAllowedFails: 1
     RateLimitErrorAllowedFails: 0
+  # Fallbacks always change the underlying model: same-model fallbacks only re-hit the
+  # throttled account. The architect never silently downgrades to a coder.
   fallbacks:
-  - architect:
-    - coder
   - coder:
-    - coder-b
     - coder-alt
-    - fast
   - coder-b:
-    - coder
     - coder-alt
-    - fast
   - coder-alt:
     - coder-b
-    - fast
   - reviewer:
     - reviewer-backup
   - fast:

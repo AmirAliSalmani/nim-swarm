@@ -72,7 +72,7 @@ def kill_all(sig: int = signal.SIGTERM, grace: float = 5.0) -> list[str]:
     return sorted(victims)
 
 
-def throttle_aggregate_rpm(max_rpm: int = 30) -> None:
+def throttle_direct_calls(max_rpm: int = 30) -> None:
     with RPM_LOCK:
         now = time.monotonic()
         REQUEST_TIMESTAMPS[:] = [t for t in REQUEST_TIMESTAMPS if now - t < 60.0]
@@ -159,13 +159,13 @@ def opencode_run_cmd(model_alias: str, title: str, prompt: str) -> list[str]:
 
 
 def choose_model_for_attempt(task: dict[str, Any], lane_model: str, attempt: int) -> tuple[str, bool]:
-    """Automatic escalation: Attempt 1 uses lane model, Attempt 2 escalates to architect, Attempt 3+ to coder-alt."""
+    """Escalation that stays on the lane's account: attempt 1 lane model, attempt 2 the lane's
+    architect (architect on account A, architect-b on B), attempt 3+ coder-alt (alternating back to the lane model)."""
+    prev = str(task.get("assigned_model") or lane_model)
     if attempt == 1:
         return str(task.get("preferred_model") or lane_model), False
     if attempt == 2:
-        prev = str(task.get("assigned_model") or lane_model)
-        nxt = "architect" if prev != "architect" else "coder-alt"
-        return nxt, (nxt != prev)
-    prev = str(task.get("assigned_model") or lane_model)
-    nxt = "coder-alt" if prev != "coder-alt" else "coder"
-    return nxt, (nxt != prev)
+        nxt = "architect" if lane_model == "coder" else "architect-b"
+    else:
+        nxt = lane_model if prev == "coder-alt" else "coder-alt"
+    return nxt, nxt != prev

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .agents import throttle_aggregate_rpm
+from .agents import throttle_direct_calls
 from .common import REQUIRED_REVIEW_KEYS, SPEC_FILE_NAME
 
 DEFAULT_REVIEW_MAX_DIFF_CHARS = 60000
@@ -33,7 +33,7 @@ def call_litellm_json(
     user_prompt: str,
     timeout: int = 610,
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any]]:
-    throttle_aggregate_rpm()
+    throttle_direct_calls()
     t0 = time.monotonic()
     meta: dict[str, Any] = {"http_status": None, "actual_model": None, "total_seconds": 0.0, "error": None}
     body = {

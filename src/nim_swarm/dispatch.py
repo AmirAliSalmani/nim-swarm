@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agents
-from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, run_agent, throttle_aggregate_rpm
+from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, run_agent
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
 from .gitops import collect_modified_files, fingerprint_changes, main_repo_fingerprint, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
@@ -158,7 +158,6 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     jsonl_log = repo / SWARM_DIR_NAME / f"{tid}_attempt{attempt}.jsonl"
     stderr_log = repo / SWARM_DIR_NAME / f"{tid}_attempt{attempt}.stderr"
 
-    throttle_aggregate_rpm()
     t0 = time.monotonic()
     oc_env = clean_env({"LITELLM_MASTER_KEY": token})
     oc_timeout = int(task.get("max_runtime_seconds") or 600)
