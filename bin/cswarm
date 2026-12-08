@@ -101,9 +101,8 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL="architect"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="coder"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="reviewer"
 export ANTHROPIC_SMALL_FAST_MODEL="reviewer"
-export CLAUDE_CODE_SUBAGENT_MODEL="coder-b"
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | subagent=coder-b(Acct B) | /goal-eval=reviewer(Acct B)"
+echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | subagents=model set in each agent file | /goal-eval=reviewer(Acct B)"
 exec claude "${EXTRA_ARGS[@]}"
