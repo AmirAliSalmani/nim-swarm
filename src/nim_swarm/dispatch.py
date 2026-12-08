@@ -287,7 +287,7 @@ def install_stop_handlers(store: TaskStore) -> None:
     """SIGTERM/SIGINT: kill agent process groups, hand RUNNING tasks back (attempt refunded), exit 143."""
 
     def handler(signum: int, _frame: Any) -> None:
-        killed = agents.kill_all()
+        agents.STOPPING.set()
 
         def release(d: dict[str, Any]) -> None:
             for t in d["tasks"]:
@@ -296,8 +296,10 @@ def install_stop_handlers(store: TaskStore) -> None:
                     t["status"] = "CHANGES_REQUIRED"
                     t["last_feedback"] = "stopped by user"
 
-        # Hold the state lock through exit so no worker thread writes after the release.
+        # Take the state lock before killing agents and hold it through exit: a worker whose
+        # agent just died must not record that attempt before (or after) we refund it.
         with store._locked():
+            killed = agents.kill_all()
             store.update_doc(release)
             emit_event(store.repo, "RUN_STOPPED", signal=signal.Signals(signum).name, killed=killed)
             print(f"\nStopped by {signal.Signals(signum).name}; killed agents: {killed or 'none'}", flush=True)
@@ -330,6 +332,63 @@ def run_task_safely(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: 
         emit_event(ctx.repo, "TASK_INTERNAL_ERROR", task_id=task_id, error=msg)
         print(f"[{task_id}] {msg}", flush=True)
         return None
+
+
+def runnable_tasks(store: TaskStore, in_flight: set[str]) -> list[dict[str, Any]]:
+    """READY/CHANGES_REQUIRED tasks whose deps are approved; parks tasks that ran out of attempts."""
+    doc = store.read()
+    by_id = {t["id"]: t for t in doc["tasks"]}
+    out = []
+    for t in doc["tasks"]:
+        if t["id"] in in_flight or t.get("status", "READY") not in ("READY", "CHANGES_REQUIRED"):
+            continue
+        if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
+            store.update(t["id"], status="NEEDS_HUMAN")
+            continue
+        if all(by_id.get(d, {}).get("status") in ("APPROVED", "INTEGRATED") for d in t.get("depends_on") or []):
+            out.append(t)
+    return out
+
+
+def schedule(store: TaskStore, ctx: RunContext, max_workers: int, once: bool = False) -> None:
+    """Keep every lane busy: a lane that frees up immediately takes the next runnable task."""
+    lanes = LANES[:max(1, max_workers)]
+    free = list(lanes)
+    in_flight: dict[concurrent.futures.Future, tuple[str, tuple[str, str]]] = {}
+    stop_submitting = False
+    announced_pause = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+        while True:
+            if not stop_submitting and free:
+                if read_control(ctx.repo).get("paused"):
+                    if not announced_pause:
+                        print("Run is PAUSED. Run 'sw resume' or click Resume in dashboard...", flush=True)
+                        announced_pause = True
+                    if not in_flight:
+                        time.sleep(2)
+                        continue
+                else:
+                    announced_pause = False
+                    busy = {tid for tid, _ in in_flight.values()}
+                    for t in runnable_tasks(store, busy):
+                        if not free:
+                            break
+                        lane = free.pop(0)
+                        print(f"[{lane[0]}] dispatching {t['id']}", flush=True)
+                        in_flight[pool.submit(run_task_safely, store, t["id"], lane, ctx)] = (t["id"], lane)
+            if not in_flight:
+                break
+            done, _ = concurrent.futures.wait(in_flight, timeout=2 if announced_pause else None,
+                                              return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                tid, lane = in_flight.pop(fut)
+                fut.result()
+                free.append(lane)
+                free.sort(key=lanes.index)
+                status = store.get(tid).get("status")
+                emit_event(ctx.repo, "TASK_FINISHED", task_id=tid, status=status, worker=lane[0])
+                if once:
+                    stop_submitting = True
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -378,46 +437,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_workers = max(1, min(2, int(args.max_workers)))
         ctx = RunContext(repo=repo, port=port, token=token, catalog=catalog, skip_review=args.skip_review, run_base=base_commit)
 
-        while True:
-            # Respect Pause control between waves
-            announced_pause = False
-            while read_control(repo).get("paused"):
-                if not announced_pause:
-                    print("Run is PAUSED. Run 'sw resume' or click Resume in dashboard...", flush=True)
-                    announced_pause = True
-                time.sleep(2)
-
-            doc = store.read()
-            by_id = {t["id"]: t for t in doc["tasks"]}
-            runnable = []
-            for t in doc["tasks"]:
-                st = t.get("status", "READY")
-                if st not in ("READY", "CHANGES_REQUIRED"):
-                    continue
-                if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
-                    store.update(t["id"], status="NEEDS_HUMAN")
-                    continue
-                deps = t.get("depends_on") or []
-                if all(by_id[d].get("status") in ("APPROVED", "INTEGRATED") for d in deps):
-                    runnable.append(t)
-
-            if not runnable:
-                break
-
-            batch = runnable[:max_workers]
-            print(f"\nDispatching wave ({len(batch)} parallel task(s)): {[t['id'] for t in batch]}", flush=True)
-
-            if len(batch) == 1:
-                run_task_safely(store, batch[0]["id"], LANES[0], ctx)
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                    futs = [pool.submit(run_task_safely, store, t["id"], LANES[idx % len(LANES)], ctx)
-                            for idx, t in enumerate(batch)]
-                    for fut in concurrent.futures.as_completed(futs):
-                        fut.result()
-
-            if args.once:
-                break
+        schedule(store, ctx, max_workers, once=args.once)
 
         cmd_status(args)
         unfinished = [t["id"] for t in store.read()["tasks"] if t.get("status") not in ("APPROVED", "INTEGRATED")]

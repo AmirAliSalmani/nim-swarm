@@ -227,3 +227,24 @@ class StopTest(RepoCase):
         self.assertEqual(s["status"], "CHANGES_REQUIRED", out)
         self.assertEqual(int(s.get("attempts") or 0), 0)
         self.assertEqual(s["last_feedback"], "stopped by user")
+
+
+class SchedulerTest(RepoCase):
+    def test_free_lane_picks_up_next_task(self):
+        from tests.helpers import events
+        write_tasks(self.repo, [
+            {"id": f"T{i}", "title": f"t{i}", "write_scope": [f"src/t{i}.py"], "verify_cmds": ["true"]}
+            for i in (1, 2, 3)
+        ])
+        plan = {"T1": {"sleep": 4, "write": {"src/t1.py": "1\n"}},
+                "T2": {"write": {"src/t2.py": "2\n"}}, "T3": {"write": {"src/t3.py": "3\n"}}}
+        res = run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        evs = events(self.repo)
+        order = [(e["event"], e.get("task_id")) for e in evs]
+        out = res.stdout + res.stderr
+        self.assertIn(("TASK_FINISHED", "T1"), order, out)
+        self.assertLess(order.index(("TASK_STARTED", "T3")), order.index(("TASK_FINISHED", "T1")), order)
+        started = {e["task_id"]: e["worker"] for e in evs if e["event"] == "TASK_STARTED"}
+        self.assertEqual(started["T3"], started["T2"])
+        self.assertNotEqual(started["T1"], started["T2"])
+        self.assertEqual({t["status"] for t in tasks_by_id(self.repo).values()}, {"APPROVED"})
