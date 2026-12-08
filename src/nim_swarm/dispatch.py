@@ -17,7 +17,7 @@ from . import agents
 from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, run_agent, throttle_aggregate_rpm
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
-from .gitops import collect_modified_files, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
+from .gitops import collect_modified_files, fingerprint_changes, main_repo_fingerprint, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
 from .review import DEFAULT_REVIEW_MAX_DIFF_CHARS, SPEC_PROMPT_CHARS, call_litellm_json, clip, finalize_after_review, run_independent_review
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
@@ -165,6 +165,7 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     oc_rc = -1
     timed_out = False
     cmd = opencode_run_cmd(model_alias, f"{tid} [{model_alias}] #{attempt}", prompt)
+    fingerprint_before = main_repo_fingerprint(repo)
 
     with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "w", encoding="utf-8") as ferr:
         oc_rc = run_agent(tid, cmd, cwd=wt, stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
@@ -180,6 +181,7 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
             oc_rc = run_agent(tid, cmd_fb, cwd=wt, stdout=fout, stderr=ferr, timeout=fb_budget, env=oc_env)
         timed_out = oc_rc == 124
 
+    main_changes = fingerprint_changes(fingerprint_before, main_repo_fingerprint(repo))
     total_sec = round(time.monotonic() - t0, 2)
     oc_stats = parse_opencode_jsonl(jsonl_log)
     if oc_stats.get("session_id"):
@@ -196,7 +198,13 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     review_payload: dict[str, Any] | None = None
     review_meta: dict[str, Any] = {}
 
-    if timed_out:
+    if main_changes:
+        # Agents run with full user permissions; anything outside the worktree needs a human look.
+        task["status"] = "NEEDS_HUMAN"
+        task["last_feedback"] = ("main repository changed during this attempt (by the agent or by you): "
+                                 + ", ".join(main_changes))
+        emit_event(repo, "MAIN_REPO_MODIFIED", task_id=tid, attempt=attempt, paths=main_changes)
+    elif timed_out:
         task["last_feedback"] = f"Worker timed out after {oc_timeout}s."
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
         emit_event(repo, "TASK_TIMEOUT", task_id=tid, attempt=attempt, model=model_alias)

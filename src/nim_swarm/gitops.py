@@ -91,6 +91,32 @@ def prepare_worktree(repo: Path, wt: Path, branch: str, base_commit: str, reset:
         raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
 
 
+# Files the dispatcher itself writes in the main checkout while agents run.
+FINGERPRINT_IGNORE = (".swarm/", "tasks.yaml")
+
+
+def main_repo_fingerprint(repo: Path) -> tuple[str, list[str]]:
+    """(HEAD sha, sorted porcelain entries) of the main checkout, minus the dispatcher's own state files."""
+    head = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo, timeout=15).stdout.strip()
+    out = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=all"],
+                  cwd=repo, timeout=30).stdout
+    entries = []
+    for line in out.splitlines():
+        path = line[3:]
+        if path.startswith(FINGERPRINT_IGNORE[0]) or path == FINGERPRINT_IGNORE[1]:
+            continue
+        entries.append(line)
+    return head, sorted(entries)
+
+
+def fingerprint_changes(before: tuple[str, list[str]], after: tuple[str, list[str]]) -> list[str]:
+    """Human-readable list of what differs between two fingerprints (empty when identical)."""
+    changed = sorted({e[3:] for e in set(before[1]) ^ set(after[1])})
+    if before[0] != after[0]:
+        changed.insert(0, f"HEAD {before[0][:8]} -> {after[0][:8]}")
+    return changed
+
+
 def remove_worktree(repo: Path, wt: Path) -> None:
     if wt.exists():
         run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=30)

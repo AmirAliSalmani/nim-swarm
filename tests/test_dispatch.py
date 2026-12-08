@@ -248,3 +248,27 @@ class SchedulerTest(RepoCase):
         self.assertEqual(started["T3"], started["T2"])
         self.assertNotEqual(started["T1"], started["T2"])
         self.assertEqual({t["status"] for t in tasks_by_id(self.repo).values()}, {"APPROVED"})
+
+
+class TamperTest(RepoCase):
+    def test_agent_writing_main_repo_is_flagged(self):
+        from tests.helpers import events
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]}])
+        plan = {"A": {"write": {"src/a.py": "A\n"}, "write_abs": {str(self.repo / "evil.txt"): "pwned\n"}}}
+        res = run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        a = tasks_by_id(self.repo)["A"]
+        self.assertEqual(a["status"], "NEEDS_HUMAN", res.stdout + res.stderr)
+        self.assertIn("main repository changed during this attempt", a["last_feedback"])
+        self.assertIn("evil.txt", a["last_feedback"])
+        ev = [e for e in events(self.repo) if e["event"] == "MAIN_REPO_MODIFIED"]
+        self.assertEqual(ev[-1]["task_id"], "A")
+        self.assertIn("evil.txt", " ".join(ev[-1]["paths"]))
+
+    def test_clean_attempt_not_flagged(self):
+        from tests.helpers import events
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"]},
+                                {"id": "B", "title": "b", "write_scope": ["src/b.py"], "verify_cmds": ["true"]}])
+        plan = {"A": {"write": {"src/a.py": "A\n"}}, "B": {"write": {"src/b.py": "B\n"}, "sleep": 1}}
+        run_swarm(self.repo, "run", "--skip-review", plan=plan)
+        self.assertEqual({t["status"] for t in tasks_by_id(self.repo).values()}, {"APPROVED"})
+        self.assertNotIn("MAIN_REPO_MODIFIED", [e["event"] for e in events(self.repo)])
