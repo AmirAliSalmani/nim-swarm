@@ -22,7 +22,7 @@ from .review import DEFAULT_REVIEW_MAX_DIFF_CHARS, SPEC_PROMPT_CHARS, call_litel
 from .scope import check_write_scope
 from .skills import load_task_skills, save_skills_catalog, scan_skills
 from .tasks import TaskStore, load_tasks_doc, validate_tasks_doc
-from .verify import capture_baseline, run_verify_cmds
+from .verify import DEFAULT_VERIFY_TIMEOUT, capture_baseline, run_verify_cmds
 
 
 @dataclass
@@ -70,6 +70,10 @@ def prepare_task_worktree(
             detail = (res.stdout + res.stderr).strip().splitlines()
             raise DependencyMergeError(f"{dep_id} ({dep_commit[:8]}): {detail[-1] if detail else 'merge failed'}")
     return wt, git_head(wt)
+
+
+def verify_timeout(task: dict[str, Any]) -> int:
+    return int(task.get("verify_timeout_seconds") or DEFAULT_VERIFY_TIMEOUT)
 
 
 def apply_review_outcome(repo: Path, task: dict[str, Any], review_status: str, review_payload: dict[str, Any] | None,
@@ -172,7 +176,8 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
             "--model", f"nim-proxy/{model_alias}", "--format", "json", prompt,
         ]
         with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "a", encoding="utf-8") as ferr:
-            oc_rc = run_agent(tid, cmd_fb, cwd=wt, stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
+            fb_budget = max(30, oc_timeout - (time.monotonic() - t0))
+            oc_rc = run_agent(tid, cmd_fb, cwd=wt, stdout=fout, stderr=ferr, timeout=fb_budget, env=oc_env)
         timed_out = oc_rc == 124
 
     total_sec = round(time.monotonic() - t0, 2)
@@ -210,7 +215,7 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
         task["status"] = "NEEDS_HUMAN" if attempt >= max_attempts else "CHANGES_REQUIRED"
         emit_event(repo, "TASK_EMPTY", task_id=tid, attempt=attempt)
     else:
-        tests_passed, ci_log, fail_sig = run_verify_cmds(wt, task["verify_cmds"])
+        tests_passed, ci_log, fail_sig = run_verify_cmds(wt, task["verify_cmds"], timeout=verify_timeout(task))
         if not tests_passed:
             prev_sig = task.get("last_fail_sig")
             task["last_fail_sig"] = fail_sig
@@ -237,8 +242,12 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
             emit_event(repo, "COMMIT_CREATED", task_id=tid, commit=commit_hash[:8], model=model_alias)
 
             if skip_review:
+                # Skipping the reviewer removes a gate, so only low-risk work may auto-approve.
                 review_status = "SKIPPED"
-                task["status"] = "AWAITING_APPROVAL" if risk == "high" else "APPROVED"
+                task["review"] = {"skipped": True}
+                task["status"] = "APPROVED" if risk == "low" else "AWAITING_APPROVAL"
+                task["last_feedback"] = ""
+                emit_event(repo, "REVIEW_SKIPPED", task_id=tid, risk=risk, status=task["status"])
             else:
                 diff_res = run_cmd(["git", "diff", f"{base_commit}..{commit_hash}"], cwd=wt, timeout=30)
                 review_status, review_payload, review_meta = run_independent_review(
@@ -529,7 +538,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             elapsed = round(time.monotonic() - t0, 2)
             changed = collect_modified_files(wt, cand_base)
             scope_ok, unauth = check_write_scope(changed, task["write_scope"])
-            tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"]) if (scope_ok and changed) else (False, "Skipped", "")
+            tests_ok, ci_log, _ = run_verify_cmds(wt, task["verify_cmds"], timeout=verify_timeout(task)) if (scope_ok and changed) else (False, "Skipped", "")
             commit = None
             if scope_ok and tests_ok:
                 final_changes = collect_modified_files(wt, cand_base)

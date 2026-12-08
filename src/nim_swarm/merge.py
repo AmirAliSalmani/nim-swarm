@@ -19,7 +19,7 @@ from .gitops import (
     worktree_path_for,
 )
 from .tasks import TaskStore
-from .verify import run_verify_cmds
+from .verify import DEFAULT_FINAL_VERIFY_TIMEOUT, run_verify_cmds
 
 
 def _verify_commands(doc: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str]:
@@ -91,7 +91,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 return 0
 
             all_cmds = _verify_commands(doc, to_merge)
-            ok, ci_log, _ = run_verify_cmds(integ_wt, all_cmds, timeout=240)
+            ok, ci_log, _ = run_verify_cmds(integ_wt, all_cmds,
+                                            timeout=int(doc.get("final_verify_timeout_seconds") or DEFAULT_FINAL_VERIFY_TIMEOUT))
             if not ok:
                 run_cmd(["git", "reset", "--hard", pre_tip], cwd=integ_wt, timeout=30)
                 print("INTEGRATION / FINAL ACCEPTANCE FAILED (rolled back):\n" + ci_log[-2000:])

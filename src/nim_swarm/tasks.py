@@ -34,6 +34,10 @@ def save_tasks_doc(repo: Path, doc: dict[str, Any]) -> None:
         atomic_write_yaml(repo / TASKS_FILE_NAME, doc)
 
 
+def _positive_int_or_none(v: Any) -> bool:
+    return v is None or (isinstance(v, int) and not isinstance(v, bool) and v > 0)
+
+
 def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = None) -> list[str]:
     errors: list[str] = []
     tasks = doc.get("tasks") or []
@@ -41,9 +45,9 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
     known_skills = set((catalog or {}).get("skills", {}).keys())
     lower_ids: dict[str, str] = {}
 
-    rmd = doc.get("review_max_diff_chars")
-    if rmd is not None and (isinstance(rmd, bool) or not isinstance(rmd, int) or rmd <= 0):
-        errors.append(f"review_max_diff_chars must be a positive integer (got {rmd!r}).")
+    for key in ("review_max_diff_chars", "final_verify_timeout_seconds"):
+        if not _positive_int_or_none(doc.get(key)):
+            errors.append(f"{key} must be a positive integer (got {doc.get(key)!r}).")
 
     for idx, t in enumerate(tasks):
         if not isinstance(t, dict):
@@ -64,6 +68,9 @@ def validate_tasks_doc(doc: dict[str, Any], catalog: dict[str, Any] | None = Non
         for req in ("title", "write_scope", "verify_cmds", "acceptance_criteria"):
             if not t.get(req):
                 errors.append(f"{tid}: missing required non-empty field '{req}'.")
+        for key in ("verify_timeout_seconds", "max_runtime_seconds"):
+            if not _positive_int_or_none(t.get(key)):
+                errors.append(f"{tid}: {key} must be a positive integer (got {t.get(key)!r}).")
         st = t.get("status", "READY")
         if st not in VALID_STATUSES:
             errors.append(f"{tid}: invalid status '{st}'.")

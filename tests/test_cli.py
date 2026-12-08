@@ -83,3 +83,46 @@ class ApproveTest(CliCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GateTighteningTest(CliCase):
+    def test_retry_refuses_integrated(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"],
+                                 "status": "INTEGRATED"}])
+        res = run_swarm(self.repo, "retry", "A")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("cannot retry task in status INTEGRATED", res.stdout + res.stderr)
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "INTEGRATED")
+
+    def test_retry_allowed_from_needs_human(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"],
+                                 "status": "NEEDS_HUMAN", "attempts": 3}])
+        self.assertEqual(run_swarm(self.repo, "retry", "A").returncode, 0)
+        self.assertEqual(tasks_by_id(self.repo)["A"]["status"], "CHANGES_REQUIRED")
+
+    def test_verify_timeout_respected(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["sleep 3"],
+                                 "verify_timeout_seconds": 1, "max_attempts": 1}])
+        run_swarm(self.repo, "run", "--skip-review", plan={"A": {"write": {"src/a.py": "A\n"}}})
+        a = tasks_by_id(self.repo)["A"]
+        self.assertNotIn(a["status"], ("APPROVED", "AWAITING_APPROVAL"))
+        self.assertIn("TIMEOUT after 1s", a["last_feedback"])
+
+    def test_skip_review_medium_risk_awaits_approval(self):
+        from tests.helpers import events
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"],
+                                 "risk": "medium"}])
+        run_swarm(self.repo, "run", "--skip-review", plan={"A": {"write": {"src/a.py": "A\n"}}})
+        a = tasks_by_id(self.repo)["A"]
+        self.assertEqual(a["status"], "AWAITING_APPROVAL")
+        self.assertEqual(a["review"], {"skipped": True})
+        self.assertIn("REVIEW_SKIPPED", [e["event"] for e in events(self.repo)])
+
+    def test_invalid_timeout_rejected_by_validate(self):
+        write_tasks(self.repo, [{"id": "A", "title": "a", "write_scope": ["src/a.py"], "verify_cmds": ["true"],
+                                 "verify_timeout_seconds": 0}], final_verify_timeout_seconds="ten")
+        res = run_swarm(self.repo, "validate")
+        out = res.stdout + res.stderr
+        self.assertNotEqual(res.returncode, 0, out)
+        self.assertIn("verify_timeout_seconds", out)
+        self.assertIn("final_verify_timeout_seconds", out)

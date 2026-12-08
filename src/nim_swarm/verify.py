@@ -17,6 +17,8 @@ _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-
 _HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
 _DUR_RE = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s| seconds)\b")
 SIG_TAIL_CHARS = 2000
+DEFAULT_VERIFY_TIMEOUT = 180
+DEFAULT_FINAL_VERIFY_TIMEOUT = 600
 
 
 def failure_signature(failures: list[tuple[str, int, str]], worktree: Path) -> str:

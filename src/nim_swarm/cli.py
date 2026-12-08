@@ -214,6 +214,9 @@ def cmd_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+RETRYABLE_STATUSES = frozenset({"CHANGES_REQUIRED", "NEEDS_HUMAN", "NEEDS_REVIEW", "FAILED"})
+
+
 def cmd_retry(args: argparse.Namespace) -> int:
     repo = git_root()
     doc = load_tasks_doc(repo)
@@ -222,6 +225,10 @@ def cmd_retry(args: argparse.Namespace) -> int:
         print(f"ERROR: Task '{args.task_id}' not found.", file=sys.stderr)
         return 1
     t = matches[0]
+    if t.get("status") not in RETRYABLE_STATUSES:
+        print(f"ERROR: cannot retry task in status {t.get('status')} (allowed: {', '.join(sorted(RETRYABLE_STATUSES))}).",
+              file=sys.stderr)
+        return 1
     fields = {"status": "CHANGES_REQUIRED" if int(t.get("attempts") or 0) > 0 else "READY", "last_fail_sig": ""}
     if int(t.get("attempts") or 0) >= int(t.get("max_attempts") or 3):
         fields["max_attempts"] = int(t.get("attempts") or 0) + 1
