@@ -19,6 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..agents import parse_opencode_jsonl
 from ..common import H_PROTO, SWARM_DIR_NAME, TASKS_FILE_NAME, check_proxy_health, clean_env, emit_event, read_control, run_cmd, tail_lines
 from ..gitops import git_current_branch, git_head, git_root
@@ -339,7 +340,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 self.send_json(400, {"output": f"Unknown action: {action}"})
 
     url = f"{H_PROTO}{host}:{ui_port}"
-    print(f"Swarm Project Control Center v1.5 running at: {url}  (Ctrl+C to stop)", flush=True)
+    print(f"Swarm Project Control Center v{__version__} running at: {url}  (Ctrl+C to stop)", flush=True)
     if not args.no_open and host in ("127.0.0.1", "localhost"):
         webbrowser.open(url)
 

@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from .agents import parse_opencode_jsonl
 from .common import DECISIONS_FILE_NAME, OPENCODE_CONFIG_NAME, SPEC_FILE_NAME, SWARM_DIR_NAME, TASKS_FILE_NAME, atomic_write_text, atomic_write_yaml, check_proxy_health, emit_event, read_control, set_paused, utc_now
 from .gitops import git_current_branch, git_root, task_has_live_commit
@@ -84,7 +85,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     catalog = scan_skills()
     save_skills_catalog(repo, catalog)
     emit_event(repo, "PROJECT_INITIALIZED", skills_indexed=catalog["count"])
-    print(f"Initialized swarm v1.5 + .vscode/tasks.json in {repo} (proxy :{port}, {catalog['count']} skills indexed).")
+    print(f"Initialized swarm v{__version__} + .vscode/tasks.json in {repo} (proxy :{port}, {catalog['count']} skills indexed).")
     return 0
 
 
@@ -250,7 +251,7 @@ def cmd_watch(_args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="swarm", description="NIM Swarm v1.5 Multi-Agent Dispatcher")
+    parser = argparse.ArgumentParser(prog="swarm", description=f"NIM Swarm v{__version__} Multi-Agent Dispatcher")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init")

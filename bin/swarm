@@ -104,7 +104,7 @@ interactive_menu() {
   local py_bin="$1"
   ensure_proxy
   echo ""
-  echo "================ NIM SWARM v1.5 MENU ================"
+  echo "================ NIM SWARM v1.6 MENU ================"
   if [[ -f "tasks.yaml" ]]; then
     "$py_bin" -m nim_swarm status
   else
