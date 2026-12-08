@@ -8,6 +8,7 @@ import argparse
 import hmac
 import json
 import secrets
+import signal
 import traceback
 import os
 import subprocess
@@ -106,6 +107,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             proc = subprocess.Popen(
                 cmd_list, cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, env=clean_env({"SWARM_PROXY_PORT": str(proxy_port)}),
+                start_new_session=True,
             )
             job_state["proc"] = proc
 
@@ -312,7 +314,10 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 with job_lock:
                     p = job_state["proc"]
                     if p is not None and p.poll() is None:
-                        p.terminate()
+                        try:
+                            os.killpg(p.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
                         job_state["lines"].append("\n[Terminated by user]\n")
                         emit_event(repo, "RUN_STOPPED", job=job_state["name"])
                         msg = f"Stopped: {job_state['name']}"

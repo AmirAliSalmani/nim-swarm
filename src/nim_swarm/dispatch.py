@@ -6,14 +6,15 @@ import argparse
 import concurrent.futures
 import json
 import os
-import subprocess
+import signal
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, throttle_aggregate_rpm
+from . import agents
+from .agents import choose_model_for_attempt, opencode_run_cmd, parse_opencode_jsonl, run_agent, throttle_aggregate_rpm
 from .cli import cmd_status
 from .common import SPEC_FILE_NAME, SWARM_DIR_NAME, acquire_repo_lock, append_jsonl, clean_env, emit_event, read_control, run_cmd, utc_now
 from .gitops import collect_modified_files, commit_worktree_changes, discard_worktree_changes, git_head, git_root, is_ancestor, prepare_worktree, remove_worktree, resolve_run_base, sync_integration, worktree_path_for
@@ -141,26 +142,18 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     timed_out = False
     cmd = opencode_run_cmd(model_alias, f"{tid} [{model_alias}] #{attempt}", prompt)
 
-    try:
-        with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "w", encoding="utf-8") as ferr:
-            proc = subprocess.run(cmd, cwd=str(wt), stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
-            oc_rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        oc_rc = 124
+    with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "w", encoding="utf-8") as ferr:
+        oc_rc = run_agent(tid, cmd, cwd=wt, stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
+    timed_out = oc_rc == 124
 
-    if not timed_out and oc_rc != 0 and "--standalone" not in cmd and jsonl_log.stat().st_size == 0:
+    if not timed_out and oc_rc not in (0, 143) and "--standalone" not in cmd and jsonl_log.stat().st_size == 0:
         cmd_fb = [
             "opencode", "run", "--standalone", "--auto", "--archived",
             "--model", f"nim-proxy/{model_alias}", "--format", "json", prompt,
         ]
-        try:
-            with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "a", encoding="utf-8") as ferr:
-                proc = subprocess.run(cmd_fb, cwd=str(wt), stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
-                oc_rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            oc_rc = 124
+        with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "a", encoding="utf-8") as ferr:
+            oc_rc = run_agent(tid, cmd_fb, cwd=wt, stdout=fout, stderr=ferr, timeout=oc_timeout, env=oc_env)
+        timed_out = oc_rc == 124
 
     total_sec = round(time.monotonic() - t0, 2)
     oc_stats = parse_opencode_jsonl(jsonl_log)
@@ -290,6 +283,30 @@ def execute_single_task(store: TaskStore, task_id: str, lane: tuple[str, str], c
     return metric
 
 
+def install_stop_handlers(store: TaskStore) -> None:
+    """SIGTERM/SIGINT: kill agent process groups, hand RUNNING tasks back (attempt refunded), exit 143."""
+
+    def handler(signum: int, _frame: Any) -> None:
+        killed = agents.kill_all()
+
+        def release(d: dict[str, Any]) -> None:
+            for t in d["tasks"]:
+                if t.get("status") == "RUNNING":
+                    t["attempts"] = max(0, int(t.get("attempts") or 0) - 1)
+                    t["status"] = "CHANGES_REQUIRED"
+                    t["last_feedback"] = "stopped by user"
+
+        # Hold the state lock through exit so no worker thread writes after the release.
+        with store._locked():
+            store.update_doc(release)
+            emit_event(store.repo, "RUN_STOPPED", signal=signal.Signals(signum).name, killed=killed)
+            print(f"\nStopped by {signal.Signals(signum).name}; killed agents: {killed or 'none'}", flush=True)
+            os._exit(143)
+
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+
+
 def run_task_safely(store: TaskStore, task_id: str, lane: tuple[str, str], ctx: RunContext) -> dict[str, Any] | None:
     """Run one task; an unexpected exception parks that task instead of killing the run."""
     attempts_before = int(store.get(task_id).get("attempts") or 0)
@@ -334,6 +351,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
 
         store = TaskStore(repo)
+        install_stop_handlers(store)
         recovered_ids: list[str] = []
 
         def recover(d: dict[str, Any]) -> None:
@@ -421,6 +439,7 @@ def cmd_race(args: argparse.Namespace) -> int:
         catalog = scan_skills()
         save_skills_catalog(repo, catalog)
         store = TaskStore(repo)
+        install_stop_handlers(store)
         doc = store.read()
         errs = validate_tasks_doc(doc, catalog)
         if errs:
@@ -456,12 +475,11 @@ def cmd_race(args: argparse.Namespace) -> int:
             jsonl_log = repo / SWARM_DIR_NAME / f"race_{task['id']}_{slot}.jsonl"
             t0 = time.monotonic()
             cmd = opencode_run_cmd(model_alias, f"RACE-{slot} {task['id']} [{model_alias}]", prompt)
-            with open(jsonl_log, "w", encoding="utf-8") as fout:
-                proc = subprocess.run(
-                    cmd, cwd=str(wt), stdout=fout, stderr=subprocess.PIPE,
-                    timeout=int(task.get("max_runtime_seconds") or 600),
-                    env=clean_env({"LITELLM_MASTER_KEY": token}),
-                )
+            stderr_log = repo / SWARM_DIR_NAME / f"race_{task['id']}_{slot}.stderr"
+            with open(jsonl_log, "w", encoding="utf-8") as fout, open(stderr_log, "w", encoding="utf-8") as ferr:
+                rc = run_agent(f"{task['id']}#{slot}", cmd, cwd=wt, stdout=fout, stderr=ferr,
+                               timeout=int(task.get("max_runtime_seconds") or 600),
+                               env=clean_env({"LITELLM_MASTER_KEY": token}))
             elapsed = round(time.monotonic() - t0, 2)
             changed = collect_modified_files(wt, cand_base)
             scope_ok, unauth = check_write_scope(changed, task["write_scope"])
@@ -476,7 +494,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             diff_txt = run_cmd(["git", "diff", f"{cand_base}..{commit}"], cwd=wt, timeout=30).stdout if commit else ""
             return {
                 "slot": slot, "model": model_alias, "branch": branch, "wt": str(wt),
-                "rc": proc.returncode, "elapsed": elapsed, "scope_ok": scope_ok,
+                "rc": rc, "elapsed": elapsed, "scope_ok": scope_ok,
                 "unauthorized": unauth, "tests_ok": tests_ok, "ci_log": ci_log,
                 "commit": commit, "diff": diff_txt, "base": cand_base,
             }

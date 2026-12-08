@@ -188,3 +188,42 @@ class InternalErrorTest(RepoCase):
         self.assertEqual(int(tasks["E"].get("attempts") or 0), 0)
         self.assertIn("internal error", tasks["E"]["last_feedback"])
         self.assertNotIn("RUNNING", [t["status"] for t in tasks.values()])
+
+
+class StopTest(RepoCase):
+    def test_sigterm_kills_agents_and_resets_tasks(self):
+        import os
+        import signal
+        import subprocess
+        import time
+        from tests.helpers import swarm_cmd, swarm_env
+        write_tasks(self.repo, [{"id": "S", "title": "s", "write_scope": ["src/s.py"], "verify_cmds": ["true"]}])
+        piddir = self.tmp / "pids"
+        env = swarm_env(self.repo, plan={"S": {"sleep": 30, "write": {"src/s.py": "S\n"}}})
+        env["FAKE_OC_PIDDIR"] = str(piddir)
+        proc = subprocess.Popen(swarm_cmd("run", "--skip-review"), cwd=str(self.repo), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        pidfile = piddir / "S.pid"
+        for _ in range(200):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), "stub never started")
+        agent_pid = int(pidfile.read_text())
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=15)
+        deadline = time.monotonic() + 8
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(agent_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.1)
+        self.assertFalse(alive, "agent process survived SIGTERM of the run")
+        self.assertEqual(proc.returncode, 143, out)
+        s = tasks_by_id(self.repo)["S"]
+        self.assertEqual(s["status"], "CHANGES_REQUIRED", out)
+        self.assertEqual(int(s.get("attempts") or 0), 0)
+        self.assertEqual(s["last_feedback"], "stopped by user")

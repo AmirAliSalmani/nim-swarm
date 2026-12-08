@@ -127,6 +127,7 @@ class TaskStore:
     """
 
     _thread_lock = threading.RLock()
+    _held = threading.local()
 
     def __init__(self, repo: Path) -> None:
         self.repo = repo
@@ -134,13 +135,23 @@ class TaskStore:
 
     @contextlib.contextmanager
     def _locked(self):
+        # Re-entrant per thread: a nested flock on a second fd would deadlock against ourselves.
+        if getattr(TaskStore._held, "depth", 0):
+            TaskStore._held.depth += 1
+            try:
+                yield
+            finally:
+                TaskStore._held.depth -= 1
+            return
         with TaskStore._thread_lock:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.lock_path, "a", encoding="utf-8") as f:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                TaskStore._held.depth = 1
                 try:
                     yield
                 finally:
+                    TaskStore._held.depth = 0
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
     def read(self) -> dict[str, Any]:

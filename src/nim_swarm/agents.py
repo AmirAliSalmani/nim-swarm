@@ -4,11 +4,72 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .common import REQUEST_TIMESTAMPS, RPM_LOCK
+
+
+ACTIVE: dict[str, int] = {}
+ACTIVE_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
+def _killpg(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_agent(key: str, cmd: list[str], *, cwd: Path, stdout: Any, stderr: Any, timeout: float, env: dict[str, str]) -> int:
+    """Run an agent in its own process group so a stop/timeout can kill everything it spawned.
+
+    Returns the exit code, 124 on timeout, 143 when the run is being stopped.
+    """
+    if STOPPING.is_set():
+        return 143
+    proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+    with ACTIVE_LOCK:
+        ACTIVE[key] = proc.pid
+    try:
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            return 124
+    finally:
+        with ACTIVE_LOCK:
+            ACTIVE.pop(key, None)
+
+
+def kill_all(sig: int = signal.SIGTERM, grace: float = 5.0) -> list[str]:
+    """Signal every active agent process group; SIGKILL whatever is still alive after `grace` seconds."""
+    STOPPING.set()
+    with ACTIVE_LOCK:
+        victims = dict(ACTIVE)
+    for pid in victims.values():
+        _killpg(pid, sig)
+    deadline = time.monotonic() + grace
+    for pid in victims.values():
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            time.sleep(0.05)
+        else:
+            _killpg(pid, signal.SIGKILL)
+    return sorted(victims)
 
 
 def throttle_aggregate_rpm(max_rpm: int = 30) -> None:
