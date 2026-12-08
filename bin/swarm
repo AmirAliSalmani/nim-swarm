@@ -21,6 +21,8 @@ export PYTHONPATH="$SHARE_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -f "$CONF_DIR/keys.env" ]]; then
   set -a
+  # keys.env exists only at runtime
+  # shellcheck source=/dev/null
   source "$CONF_DIR/keys.env"
   set +a
 fi

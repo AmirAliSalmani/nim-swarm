@@ -36,6 +36,14 @@ class ScriptHygieneTest(unittest.TestCase):
                     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
                     self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_package_data_is_tracked(self):
+        # A file that exists locally but is gitignored passes every local test and breaks every clone.
+        pkg = ROOT / "src" / "nim_swarm"
+        on_disk = sorted(str(p.relative_to(ROOT)) for p in pkg.rglob("*")
+                         if p.is_file() and "__pycache__" not in p.parts)
+        res = subprocess.run(["git", "ls-files", "src/nim_swarm"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(sorted(set(on_disk) - set(res.stdout.split())), [])
+
     def test_no_hardcoded_home_paths(self):
         res = subprocess.run(["git", "grep", "-n", "/" + "home/", "--", ".", ":!docs"], cwd=ROOT,
                              capture_output=True, text=True)

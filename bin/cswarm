@@ -18,6 +18,8 @@ if [[ ! -f "$CONF_DIR/keys.env" ]]; then
 fi
 
 set -a
+# keys.env exists only at runtime
+# shellcheck source=/dev/null
 source "$CONF_DIR/keys.env"
 set +a
 
