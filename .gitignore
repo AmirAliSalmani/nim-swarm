@@ -1,7 +1,7 @@
 keys.env
 *.env
 !*.env.example
-opencode.json
+/opencode.json
 .swarm/
 *.log
 *.pid

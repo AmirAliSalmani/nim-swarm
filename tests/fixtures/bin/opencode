@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Stub for the `opencode` CLI used by the test suite.
+
+`opencode run ... <prompt>`: behaviour comes from the JSON plan at $FAKE_OC_PLAN,
+looked up by "<TASK_ID>@<model alias>" then "<TASK_ID>". Supported keys:
+  write:      {relative path: content}   content "@exists:<path>" -> "yes"/"no"
+  write_abs:  {absolute path: content}
+  sleep:      seconds to sleep before writing
+  rc:         exit code
+`opencode pair` sleeps 60s; `opencode service ...` exits 0.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+
+def resolve(content: str) -> str:
+    def repl(m):
+        return "yes" if Path(m.group(1)).exists() else "no"
+    return re.sub(r"@exists:(\S+?)(?=\s|$)", repl, content)
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv:
+        return 0
+    if argv[0] == "pair":
+        time.sleep(60)
+        return 0
+    if argv[0] != "run":
+        return 0
+
+    prompt = argv[-1]
+    m = re.search(r"task (\S+?):", prompt)
+    task_id = m.group(1) if m else "?"
+    model = ""
+    if "--model" in argv:
+        model = argv[argv.index("--model") + 1].split("/", 1)[-1]
+
+    plan_file = os.environ.get("FAKE_OC_PLAN")
+    plan = json.loads(Path(plan_file).read_text()) if plan_file and Path(plan_file).exists() else {}
+    spec = plan.get(f"{task_id}@{model}", plan.get(task_id, {}))
+
+    piddir = os.environ.get("FAKE_OC_PIDDIR")
+    if piddir:
+        Path(piddir).mkdir(parents=True, exist_ok=True)
+        Path(piddir, f"{task_id}.pid").write_text(str(os.getpid()))
+
+    if spec.get("sleep"):
+        time.sleep(float(spec["sleep"]))
+
+    for rel, content in (spec.get("write") or {}).items():
+        p = Path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(resolve(content))
+    for abs_path, content in (spec.get("write_abs") or {}).items():
+        p = Path(abs_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(resolve(content))
+
+    print(json.dumps({"type": "step_finish", "sessionID": f"stub-{task_id}",
+                      "part": {"reason": "done", "tokens": {"input": 10, "output": 5}}}), flush=True)
+    return int(spec.get("rc", 0))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

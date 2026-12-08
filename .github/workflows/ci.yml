@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements.txt
+      - run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+      - run: python -m unittest discover -s tests -t . -v
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in bin/swarm bin/cswarm install.sh uninstall.sh; do bash -n "$f"; done
+      - run: sudo apt-get install -y shellcheck && shellcheck bin/swarm bin/cswarm install.sh uninstall.sh

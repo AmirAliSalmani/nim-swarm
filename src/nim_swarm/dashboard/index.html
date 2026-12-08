@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="swarm-token" content="{{SWARM_TOKEN}}" />
+<title>NIM Swarm Control Center v1.6</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --red:#f85149; --purple:#bc8cff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:18px; }
+  h1 { margin:0 0 6px; font-size:20px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .pill { font-size:12px; padding:3px 9px; border-radius:999px; border:1px solid var(--border); background:#21262d; }
+  .ok { color:var(--green); border-color:#2ea04366; }
+  .warn { color:var(--amber); border-color:#d2992266; }
+  .bad { color:var(--red); border-color:#f8514966; }
+  .bar, .tabs { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+  .tabs { border-bottom:1px solid var(--border); padding-bottom:10px; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--border); padding:7px 12px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; }
+  button:hover { border-color:var(--blue); }
+  button.primary { background:#238636; border-color:#2ea043; }
+  button.danger { background:#6e2124; border-color:var(--red); }
+  button.tab.active { background:#1f6feb33; border-color:var(--blue); color:var(--blue); }
+  .progress { width:100%; height:8px; background:#21262d; border-radius:999px; overflow:hidden; margin:8px 0 14px; }
+  .progress > div { height:100%; background:var(--green); transition:width .3s; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:14px; }
+  .card h2 { margin:0 0 10px; font-size:13px; color:var(--blue); text-transform:uppercase; letter-spacing:.04em; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  pre { background:#0b0f14; border:1px solid var(--border); border-radius:6px; padding:10px; font-size:12px; overflow:auto; max-height:360px; margin:6px 0 0; white-space:pre-wrap; word-break:break-word; }
+  .muted { color:var(--muted); font-size:12px; }
+  .panel { display:none; }
+  .panel.active { display:block; }
+  .st-RUNNING { color:var(--blue); font-weight:700; }
+  .st-APPROVED, .st-INTEGRATED { color:var(--green); font-weight:700; }
+  .st-CHANGES_REQUIRED, .st-NEEDS_REVIEW, .st-AWAITING_APPROVAL { color:var(--amber); font-weight:700; }
+  .st-NEEDS_HUMAN, .st-FAILED { color:var(--red); font-weight:700; }
+  .risk-high { color:var(--red); font-weight:700; }
+  .risk-medium { color:var(--amber); }
+  .risk-low { color:var(--green); }
+</style>
+</head>
+<body>
+  <h1>
+    NIM Swarm Control Center <span class="pill">v1.6</span>
+    <span id="repoBadge" class="pill">loading...</span>
+    <span id="proxyBadge" class="pill">proxy</span>
+    <span id="progBadge" class="pill">0/0 tasks</span>
+    <span id="jobBadge" class="pill">idle</span>
+  </h1>
+  <div class="progress"><div id="progBar" style="width:0%"></div></div>
+
+  <div class="bar">
+    <button class="primary" data-action="run">Run Parallel (2x)</button>
+    <button id="pauseBtn" data-action="pause">Pause</button>
+    <button data-action="resume">Resume</button>
+    <button data-action="validate">Validate DAG</button>
+    <button data-action="merge">Merge + Final Verify</button>
+    <button data-action="skills">Re-Index Skills</button>
+    <button data-action="pair">OpenCode Pair Link</button>
+    <button class="danger" data-action="stop_job">Stop Active Run</button>
+  </div>
+
+  <div id="actionOutWrap" class="card" style="display:none;">
+    <h2>Command Output / Active Run Stream</h2>
+    <pre id="actionOut"></pre>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="tasks">Overview &amp; Tasks</button>
+    <button class="tab" data-tab="workers">Live Workers</button>
+    <button class="tab" data-tab="git">Git Diff Viewer</button>
+    <button class="tab" data-tab="events">Event Log</button>
+    <button class="tab" data-tab="skills">Skills &amp; Effectiveness</button>
+    <button class="tab" data-tab="metrics">Metrics</button>
+  </div>
+
+  <div id="tab-tasks" class="panel active">
+    <div class="card">
+      <h2>Task DAG &amp; Controls</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Status</th><th>Risk</th><th>Model</th><th>Skills</th><th>Att</th><th>Title</th><th>Actions</th></tr></thead>
+        <tbody id="taskRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-workers" class="panel">
+    <div class="grid" id="workerCards"></div>
+  </div>
+
+  <div id="tab-git" class="panel">
+    <div class="card">
+      <h2>Task Diff &amp; Commit Traceability <span id="diffLabel" class="muted"></span></h2>
+      <div class="bar" id="diffBtns"></div>
+      <pre id="diffView">Click a task button above (or "Diff" in Tasks) to inspect its exact branch diff.</pre>
+    </div>
+  </div>
+
+  <div id="tab-events" class="panel">
+    <div class="card">
+      <h2>Structured Lifecycle Events (.swarm/events.jsonl)</h2>
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Event</th><th>Details</th></tr></thead>
+        <tbody id="eventRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-skills" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Skill Effectiveness (from metrics.jsonl)</h2>
+        <table>
+          <thead><tr><th>Skill</th><th>Uses</th><th>Tests Pass</th><th>Approved</th></tr></thead>
+          <tbody id="skillEffRows"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Model Performance (from metrics.jsonl)</h2>
+        <table>
+          <thead><tr><th>Model</th><th>Runs</th><th>Pass Rate</th><th>Avg Sec</th></tr></thead>
+          <tbody id="modelEffRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Indexed Skill Registry (<span id="skillCount">0</span> skills)</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Hash</th><th>Resources</th><th>Description</th></tr></thead>
+        <tbody id="skillListRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-metrics" class="panel">
+    <div class="card">
+      <h2>Attempt Telemetry (.swarm/metrics.jsonl)</h2>
+      <table>
+        <thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Skills</th><th>Sec</th><th>Tokens</th><th>Scope</th><th>Tests</th><th>Review</th><th>Status</th></tr></thead>
+        <tbody id="metricRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+const TOKEN=document.querySelector('meta[name="swarm-token"]').content;
+function api(path, opts){opts=opts||{};opts.headers=Object.assign({'X-Swarm-Token':TOKEN},opts.headers||{});return fetch(path,opts);}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  if(b.dataset.tab) showTab(b.dataset.tab,b);
+  else if(b.dataset.diff) loadDiff(b.dataset.diff);
+  else if(b.dataset.action) act(b.dataset.action,b.dataset.task||'');
+});
+function showTab(name, btn){
+  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+  document.getElementById('tab-'+name).classList.add('active');
+  if(btn) btn.classList.add('active');
+}
+async function act(name, taskId){
+  const box=document.getElementById('actionOutWrap');
+  const pre=document.getElementById('actionOut');
+  box.style.display='block';
+  pre.textContent='Running '+name+(taskId?' ('+taskId+')':'')+'...';
+  try{
+    const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:name,task_id:taskId||''})});
+    const d=await r.json();
+    pre.textContent=d.output||JSON.stringify(d,null,2);
+  }catch(e){pre.textContent='Error: '+e;}
+  refresh();
+}
+async function loadDiff(taskId){
+  showTab('git', document.querySelectorAll('.tab')[2]);
+  document.getElementById('diffLabel').textContent='('+taskId+')';
+  document.getElementById('diffView').textContent='Loading git diff for '+taskId+'...';
+  try{
+    const r=await api('/api/diff?task_id='+encodeURIComponent(taskId));
+    const d=await r.json();
+    document.getElementById('diffView').textContent=d.diff||d.error||'No diff available.';
+  }catch(e){document.getElementById('diffView').textContent='Error: '+e;}
+}
+async function refresh(){
+  try{
+    const r=await api('/api/state');
+    const d=await r.json();
+    document.getElementById('repoBadge').textContent=(d.repo||'?')+' ('+(d.branch||'?')+')';
+    const pb=document.getElementById('proxyBadge');
+    pb.textContent='LiteLLM :'+d.proxy_port+' '+(d.proxy_healthy?'ONLINE':'OFFLINE');
+    pb.className='pill '+(d.proxy_healthy?'ok':'bad');
+
+    const tasks=d.tasks||[];
+    const done=tasks.filter(t=>t.status==='APPROVED'||t.status==='INTEGRATED').length;
+    const pct=tasks.length?Math.round((done/tasks.length)*100):0;
+    document.getElementById('progBadge').textContent=done+'/'+tasks.length+' done ('+pct+'%)';
+    document.getElementById('progBar').style.width=pct+'%';
+
+    const jb=document.getElementById('jobBadge');
+    jb.textContent=d.paused?'PAUSED':(d.running_job?('ACTIVE: '+d.running_job):'IDLE');
+    jb.className='pill '+(d.paused?'bad':(d.running_job?'warn':'ok'));
+
+    if(d.job_output){
+      document.getElementById('actionOutWrap').style.display='block';
+      document.getElementById('actionOut').textContent=d.job_output;
+    }
+
+    document.getElementById('taskRows').innerHTML=tasks.map(t=>`
+      <tr>
+        <td><b>${esc(t.id)}</b></td>
+        <td class="st-${esc(t.status)}">${esc(t.status)}</td>
+        <td class="risk-${esc(t.risk||'medium')}">${esc(t.risk||'medium')}</td>
+        <td>${esc(t.assigned_model||'-')}</td>
+        <td class="muted">${esc((t.skills||[]).join(', ')||'-')}</td>
+        <td>${esc(t.attempts||0)}</td>
+        <td>${esc(t.title)}</td>
+        <td style="white-space:nowrap;">
+          <button data-diff="${esc(t.id)}">Diff</button>
+          <button data-action="retry" data-task="${esc(t.id)}">Retry</button>
+          ${['READY','CHANGES_REQUIRED','NEEDS_HUMAN','NEEDS_REVIEW'].includes(t.status||'READY')?`<button data-action="race" data-task="${esc(t.id)}">Race</button>`:''}
+          ${(t.status==='AWAITING_APPROVAL'||t.status==='NEEDS_REVIEW')?`<button class="primary" data-action="approve" data-task="${esc(t.id)}">Approve</button>`:''}
+        </td>
+      </tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks.yaml yet.</td></tr>';
+
+    document.getElementById('diffBtns').innerHTML=tasks.map(t=>`<button data-diff="${esc(t.id)}">${esc(t.id)} (${esc(t.branch||'-')})</button>`).join('');
+
+    document.getElementById('workerCards').innerHTML=(d.workers||[]).map(w=>`
+      <div class="card">
+        <h2>${esc(w.task_id)} &middot; ${esc(w.model)} &middot; <span class="st-${esc(w.status)}">${esc(w.status)}</span></h2>
+        <div class="muted">Att #${esc(w.attempt)} | Tools: ${esc(w.tool_calls)} (err ${esc(w.tool_errors)}) | Tokens: ${esc(w.input_tokens)}/${esc(w.output_tokens)}</div>
+        <pre>${esc((w.events||[]).join('\n') || 'Waiting for stream...')}</pre>
+      </div>`).join('') || '<div class="card muted">No worker runs yet.</div>';
+
+    document.getElementById('eventRows').innerHTML=(d.events||[]).slice().reverse().slice(0,40).map(e=>{
+      const rest=Object.fromEntries(Object.entries(e).filter(([k])=>k!=='timestamp'&&k!=='event'));
+      return `<tr><td class="muted">${esc((e.timestamp||'').slice(11,19))}</td><td><b>${esc(e.event)}</b></td><td class="muted">${esc(JSON.stringify(rest))}</td></tr>`;
+    }).join('') || '<tr><td colspan="3" class="muted">No lifecycle events yet.</td></tr>';
+
+    document.getElementById('skillCount').textContent=d.skills_count||0;
+    document.getElementById('skillEffRows').innerHTML=(d.skill_stats||[]).map(s=>`
+      <tr><td><b>${esc(s.skill)}</b></td><td>${esc(s.uses)}</td><td>${esc(s.test_pass_rate)}%</td><td>${esc(s.approve_rate)}%</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No skill runs logged yet.</td></tr>';
+
+    document.getElementById('modelEffRows').innerHTML=(d.model_stats||[]).map(m=>`
+      <tr><td><b>${esc(m.model)}</b></td><td>${esc(m.runs)}</td><td>${esc(m.pass_rate)}%</td><td>${esc(m.avg_sec)}s</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No model runs logged yet.</td></tr>';
+
+    document.getElementById('skillListRows').innerHTML=(d.skills_list||[]).slice(0,80).map(s=>`
+      <tr><td><b>${esc(s.name)}</b></td><td class="muted">${esc(s.version_hash)}</td><td>${esc((s.resources||[]).length)}</td><td class="muted">${esc(s.description)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No skills indexed.</td></tr>';
+
+    document.getElementById('metricRows').innerHTML=(d.metrics||[]).slice().reverse().slice(0,20).map(m=>`
+      <tr>
+        <td class="muted">${esc((m.timestamp||'').slice(11,19))}</td>
+        <td><b>${esc(m.task_id)}</b></td>
+        <td>${esc(m.logical_model)}${m.escalated?'*':''}</td>
+        <td class="muted">${esc((m.skills_used||[]).join(', ')||'-')}</td>
+        <td>${esc(m.total_seconds)}s</td>
+        <td>${esc(m.input_tokens)}/${esc(m.output_tokens)}</td>
+        <td>${m.write_scope_ok?'OK':'FAIL'}</td>
+        <td>${m.tests_passed?'PASS':'FAIL'}</td>
+        <td>${esc(m.review_status)}</td>
+        <td class="st-${esc(m.final_status)}">${esc(m.final_status)}</td>
+      </tr>`).join('') || '<tr><td colspan="10" class="muted">No metrics logged yet.</td></tr>';
+  }catch(e){}
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

@@ -5,12 +5,20 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "Local NIM LiteLLM Proxy",
       "options": {
-        "baseURL": "http://127.0.0.1:4000/v1",
+        "baseURL": "http://127.0.0.1:__PORT__/v1",
         "apiKey": "{env:LITELLM_MASTER_KEY}"
       },
       "models": {
         "architect": {
           "name": "Architect (Kimi K3.1 Pro)",
+          "tool_call": true,
+          "limit": {
+            "context": 1000000,
+            "output": 32768
+          }
+        },
+        "architect-b": {
+          "name": "Architect B (Kimi K3.1 Pro, Acct B)",
           "tool_call": true,
           "limit": {
             "context": 1000000,
@@ -59,7 +67,5 @@
         }
       }
     }
-  },
-  "default_agent": "build",
-  "model": "nvidia/thinkingmachines/inkling-2-small"
+  }
 }

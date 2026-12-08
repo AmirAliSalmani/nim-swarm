@@ -1,5 +1,5 @@
 [Unit]
-Description=Local LiteLLM Dual-Account NVIDIA NIM Proxy (port 4000)
+Description=Local LiteLLM Dual-Account NVIDIA NIM Proxy (port __PORT__)
 After=network-online.target
 
 [Service]
@@ -8,7 +8,7 @@ EnvironmentFile=%h/.config/nim-swarm/keys.env
 Environment=NO_PROXY=127.0.0.1,localhost,::1
 Environment=no_proxy=127.0.0.1,localhost,::1
 Environment=LITELLM_LOCAL_MODEL_COST_MAP=True
-ExecStart=__LITELLM_BIN__ --config %h/.config/nim-swarm/config.yaml --host 127.0.0.1 --port 4000
+ExecStart=__LITELLM_BIN__ --config %h/.config/nim-swarm/config.yaml --host 127.0.0.1 --port __PORT__
 Restart=on-failure
 RestartSec=3
 

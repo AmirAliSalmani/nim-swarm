@@ -18,6 +18,8 @@ if [[ ! -f "$CONF_DIR/keys.env" ]]; then
 fi
 
 set -a
+# keys.env exists only at runtime
+# shellcheck source=/dev/null
 source "$CONF_DIR/keys.env"
 set +a
 
@@ -47,23 +49,28 @@ ensure_proxy() {
 
 smoke_test() {
   ensure_proxy
+  local tmp status
+  tmp=$(mktemp)
+  # max_tokens leaves room for thinking models to reason before they answer.
   echo "-- Non-stream /v1/messages (x-api-key) --"
   curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
     "${PROXY_BASE}/v1/messages" \
     -H "Content-Type: application/json" \
-    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
+    -H @<(printf 'x-api-key: %s\n' "$LITELLM_MASTER_KEY") \
     -H "anthropic-version: 2023-06-01" \
-    -d '{"model":"coder","max_tokens":32,"messages":[{"role":"user","content":"Reply with the single word OK."}]}'
+    -d '{"model":"coder","max_tokens":512,"messages":[{"role":"user","content":"Reply with the single word OK."}]}'
   echo ""
   echo "-- Stream /v1/messages (x-api-key + Bearer) --"
-  curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+  # Save the stream to a file so the status line survives; show only its first 500 bytes.
+  status=$(curl --noproxy '*' -sS -o "$tmp" -w "%{http_code}" \
     "${PROXY_BASE}/v1/messages" \
     -H "Content-Type: application/json" \
-    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
-    -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
+    -H @<(printf 'x-api-key: %s\nAuthorization: Bearer %s\n' "$LITELLM_MASTER_KEY" "$LITELLM_MASTER_KEY") \
     -H "anthropic-version: 2023-06-01" \
-    -d '{"model":"coder","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"Reply OK"}]}' | head -c 500
-  echo ""
+    -d '{"model":"coder","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"Reply OK"}]}') || true
+  head -c 500 "$tmp"
+  rm -f "$tmp"
+  printf '\n...\nHTTP_STATUS:%s\n' "${status:-000}"
 }
 
 MAIN_MODEL="coder"
@@ -101,9 +108,8 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL="architect"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="coder"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="reviewer"
 export ANTHROPIC_SMALL_FAST_MODEL="reviewer"
-export CLAUDE_CODE_SUBAGENT_MODEL="coder-b"
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | subagent=coder-b(Acct B) | /goal-eval=reviewer(Acct B)"
+echo "Launching Claude Code -> NIM Swarm (127.0.0.1:${PROXY_PORT}) | main=${MAIN_MODEL} | subagents=model set in each agent file | /goal-eval=reviewer(Acct B)"
 exec claude "${EXTRA_ARGS[@]}"
