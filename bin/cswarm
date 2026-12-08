@@ -51,7 +51,7 @@ smoke_test() {
   curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
     "${PROXY_BASE}/v1/messages" \
     -H "Content-Type: application/json" \
-    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
+    -H @<(printf 'x-api-key: %s\n' "$LITELLM_MASTER_KEY") \
     -H "anthropic-version: 2023-06-01" \
     -d '{"model":"coder","max_tokens":32,"messages":[{"role":"user","content":"Reply with the single word OK."}]}'
   echo ""
@@ -59,8 +59,7 @@ smoke_test() {
   curl --noproxy '*' -sS -w "\nHTTP_STATUS:%{http_code}\n" \
     "${PROXY_BASE}/v1/messages" \
     -H "Content-Type: application/json" \
-    -H "x-api-key: ${LITELLM_MASTER_KEY}" \
-    -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
+    -H @<(printf 'x-api-key: %s\nAuthorization: Bearer %s\n' "$LITELLM_MASTER_KEY" "$LITELLM_MASTER_KEY") \
     -H "anthropic-version: 2023-06-01" \
     -d '{"model":"coder","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"Reply OK"}]}' | head -c 500
   echo ""

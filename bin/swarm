@@ -31,9 +31,22 @@ pick_python() {
     return
   fi
   local lb lpy
-  lb="$(readlink -f "$(command -v litellm)")"
-  lpy="$(dirname "$lb")/python"
-  echo "$lpy"
+  if lb="$(command -v litellm)"; then
+    lpy="$(dirname "$(readlink -f "$lb")")/python"
+    if [[ -x "$lpy" ]] && "$lpy" -c "import yaml" 2>/dev/null; then
+      echo "$lpy"
+      return
+    fi
+  fi
+  echo "ERROR: need python3 with PyYAML (pip install pyyaml) or litellm on PATH" >&2
+  exit 1
+}
+
+rotate_proxy_log() {
+  if [[ -f "$LOG_FILE" ]] && (( $(stat -c %s "$LOG_FILE") > 5 * 1024 * 1024 )); then
+    mv -f "$LOG_FILE" "$LOG_FILE.1"
+  fi
+  echo "=== start $(date -Is) ===" >> "$LOG_FILE"
 }
 
 ensure_proxy() {
@@ -43,8 +56,9 @@ ensure_proxy() {
   local litellm_bin
   litellm_bin="$(readlink -f "$(command -v litellm)")"
   echo "Starting LiteLLM proxy on 127.0.0.1:${PROXY_PORT}..."
+  rotate_proxy_log
   setsid "$litellm_bin" --config "$PROXY_CFG" --host 127.0.0.1 --port "$PROXY_PORT" \
-    </dev/null > "$LOG_FILE" 2>&1 &
+    </dev/null >> "$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
   for _ in $(seq 1 30); do
     if curl --noproxy '*' -sf "${PROXY_BASE}/health/liveliness" >/dev/null 2>&1; then
@@ -60,7 +74,7 @@ ensure_proxy() {
 
 ensure_opencode_service() {
   local svc_pid
-  svc_pid="$(pgrep -f 'opencode.*service' | head -n1 || true)"
+  svc_pid="$(pgrep -f '^[^ ]*opencode service' | head -n1 || true)"
   if [[ -z "$svc_pid" ]]; then
     opencode service start >/dev/null 2>&1 || true
   elif ! tr '\0' '\n' < "/proc/$svc_pid/environ" 2>/dev/null | grep -q '^LITELLM_MASTER_KEY='; then
@@ -73,9 +87,14 @@ stop_proxy() {
   if [[ -f "$PID_FILE" ]]; then
     local pid
     pid="$(cat "$PID_FILE")"
-    kill "$pid" 2>/dev/null || true
+    # PIDs get reused: only signal the process if it is still a LiteLLM proxy.
+    if [[ "$pid" =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q litellm; then
+      kill "$pid" 2>/dev/null || true
+      echo "Stopped LiteLLM proxy on port $PROXY_PORT (pid $pid)."
+    else
+      echo "PID $pid is not a LiteLLM process; removing stale PID file"
+    fi
     rm -f "$PID_FILE"
-    echo "Stopped LiteLLM proxy on port $PROXY_PORT (pid $pid)."
   else
     echo "No tracked swarm proxy PID on port $PROXY_PORT."
   fi
@@ -97,7 +116,7 @@ interactive_menu() {
   echo "  3) Run Parallel Workers (2x: Account A + Account B + Escalation + Review)"
   echo "  4) Watch Live Worker Terminals"
   echo "  5) Launch Swarm Architect (OpenCode --agent swarm)"
-  echo "  6) Index & List Skills (/home/atsushi/.agents/)"
+  echo "  6) Index & List Skills ($HOME/.agents/)"
   echo "  7) Validate tasks.yaml DAG + Skills"
   echo "  8) Merge Approved -> swarm/integration (+ Final Acceptance)"
   echo "  9) Initialize Repo (SPEC.md + tasks.yaml + .vscode/tasks.json)"

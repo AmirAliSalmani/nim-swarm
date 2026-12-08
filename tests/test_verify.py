@@ -64,7 +64,7 @@ class FailureSignatureTest(unittest.TestCase):
         self.assertEqual(self.sig(dur="0.001"), self.sig(dur="0.004"))
 
     def test_worktree_path_ignored(self):
-        self.assertEqual(self.sig(wt="/tmp/wt1/repo-1/a"), self.sig(wt="/home/u/.cache/nim-swarm/wt/x/a"))
+        self.assertEqual(self.sig(wt="/tmp/wt1/repo-1/a"), self.sig(wt="/var/cache/nim-swarm/wt/x/a"))
 
     def test_hex_and_timestamps_ignored(self):
         from nim_swarm.verify import failure_signature
